@@ -32,7 +32,6 @@ import {
   RefreshCw,
   Search,
   ShoppingBag,
-  Sprout,
   Users,
   Wallet,
   X,
@@ -3438,17 +3437,11 @@ const secondaryButton =
 function BrandMark() {
   return (
     <div className="flex items-center gap-3">
-      <div className="flex h-10 w-10 items-center justify-center rounded-[14px] bg-[#285d42] text-[#e5f0df] shadow-[0_5px_12px_rgba(40,93,66,0.18)]">
-        <Sprout size={21} strokeWidth={1.9} />
-      </div>
-      <div>
-        <p className="text-[15px] font-bold tracking-[-0.035em] text-[#26392d]">
-          Karumbu
-        </p>
-        <p className="mt-0.5 text-[10px] font-medium uppercase tracking-[0.17em] text-[#89938b]">
-          Cane sugar ledger
-        </p>
-      </div>
+      <img
+        src="/logo.png"
+        alt="Karumbu - Cane Sugar Ledger"
+        className="h-12 w-auto object-contain"
+      />
     </div>
   );
 }
