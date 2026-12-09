@@ -1177,7 +1177,12 @@ export async function fetchStockOverview(): Promise<StockOverview> {
     ).catch((error: unknown) => handleMissingTable<StockSaleRow>(error)),
   ]);
 
-  const entries = entriesResult?.rows ?? [];
+  // Newest first, independent of the order the API returned.
+  const entries = [...(entriesResult?.rows ?? [])].sort(
+    (left, right) =>
+      right.added_on.localeCompare(left.added_on) ||
+      right.created_at.localeCompare(left.created_at),
+  );
   const sales = salesResult?.rows ?? [];
   const available = entriesResult !== null && salesResult !== null;
   const warnings: string[] = [];

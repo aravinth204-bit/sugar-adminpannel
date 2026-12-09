@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  ArrowDownLeft,
   ArrowLeft,
   ArrowUpRight,
   Ban,
@@ -26,12 +25,12 @@ import {
   MoreVertical,
   Phone,
   Plus,
-  Package,
   PackagePlus,
   Printer,
   RefreshCw,
   Search,
   ShoppingBag,
+  SlidersHorizontal,
   Users,
   Wallet,
   X,
@@ -75,22 +74,33 @@ import {
 const money = new Intl.NumberFormat("en-IN", {
   style: "currency",
   currency: "INR",
+  minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 });
 
+const moneyWhole = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  maximumFractionDigits: 0,
+});
+
 function formatMoney(amount: number) {
-  return money.format(amount);
+  const rounded = Math.round(amount * 100) / 100;
+  return Number.isInteger(rounded)
+    ? moneyWhole.format(rounded)
+    : money.format(rounded);
 }
 
 function formatOptionalMoney(amount: number | null) {
   return amount === null ? "Unavailable" : formatMoney(amount);
 }
 
+/** Running balance in plain words: positive = customer owes, negative = advance. */
 function formatSignedBalance(amount: number) {
   const rounded = Math.round(amount * 100) / 100;
-  if (rounded > 0) return `− ${formatMoney(rounded)}`;
-  if (rounded < 0) return `+ ${formatMoney(Math.abs(rounded))}`;
-  return formatMoney(0);
+  if (rounded > 0) return `${formatMoney(rounded)} due`;
+  if (rounded < 0) return `${formatMoney(Math.abs(rounded))} advance`;
+  return "Settled";
 }
 
 function formatMetric(
@@ -98,7 +108,7 @@ function formatMetric(
   loading: boolean,
   stale: boolean,
 ) {
-  if (loading) return "Refreshing…";
+  if (loading) return "…";
   if (stale || amount == null) return "Unavailable";
   return formatMoney(amount);
 }
@@ -109,6 +119,17 @@ function formatDate(value: string) {
     month: "short",
     year: "numeric",
   }).format(new Date(`${value.slice(0, 10)}T00:00:00`));
+}
+
+function formatShortDate(value: string) {
+  const date = value.slice(0, 10);
+  if (date === getBusinessDate()) return "Today";
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (date === getBusinessDate(yesterday)) return "Yesterday";
+  return new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" }).format(
+    new Date(`${date}T12:00:00`),
+  );
 }
 
 function formatBusinessDate(value: string) {
@@ -137,11 +158,11 @@ function safeWhatsAppPhone(phone: string | null) {
 }
 
 const NAV_ITEMS = [
-  { tab: "overview", label: "Dashboard", short: "Home", icon: LayoutDashboard },
-  { tab: "customers", label: "Customers", short: "Customers", icon: Users },
-  { tab: "payments", label: "Payments & Due", short: "Dues", icon: HandCoins },
-  { tab: "sales", label: "Sales & Management", short: "Sales", icon: ShoppingBag },
-  { tab: "stock", label: "Stock", short: "Stock", icon: Boxes },
+  { tab: "overview", label: "Home", short: "Home", title: "Home", icon: LayoutDashboard },
+  { tab: "customers", label: "Customers", short: "People", title: "Customers", icon: Users },
+  { tab: "payments", label: "Dues & Payments", short: "Dues", title: "Dues & Payments", icon: HandCoins },
+  { tab: "sales", label: "Sales", short: "Sales", title: "Sales", icon: ShoppingBag },
+  { tab: "stock", label: "Stock", short: "Stock", title: "Stock", icon: Boxes },
 ] as const;
 
 type CustomerStatusFilter = "all" | "due" | "advance" | "settled" | "no-sales";
@@ -257,6 +278,12 @@ export default function Home() {
 
     return () => subscription.unsubscribe();
   }, []);
+
+  useEffect(() => {
+    if (!successMessage) return;
+    const timer = window.setTimeout(() => setSuccessMessage(""), 4500);
+    return () => window.clearTimeout(timer);
+  }, [successMessage]);
 
   // Keep "today" correct when the app stays open past midnight: if the
   // dashboard was showing the old today, move it to the new day.
@@ -578,8 +605,8 @@ export default function Home() {
       setModal(null);
       setSuccessMessage(
         refreshed
-          ? "Customer added to your ledger."
-          : "Customer added. Customer balances are partially unavailable; see the warning above.",
+          ? "Customer added ✓"
+          : "Customer added. Some balances did not load — tap refresh.",
       );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Unable to add customer.");
@@ -671,8 +698,8 @@ export default function Home() {
       setModal(null);
       setSuccessMessage(
         customersRefreshed
-          ? "Sale recorded and customer balance updated."
-          : "Sale recorded, but the customer list could not be refreshed. Use Try again to reload it.",
+          ? "Sale saved ✓"
+          : "Saved, but the list did not reload. Tap refresh.",
       );
     } catch (error) {
       const message =
@@ -720,8 +747,8 @@ export default function Home() {
       setSelectedSale(null);
       setSuccessMessage(
         customersRefreshed
-          ? "Sale updated and customer balance recalculated."
-          : "Sale updated, but the customer list could not be refreshed. Use Try again to reload it.",
+          ? "Sale updated ✓"
+          : "Saved, but the list did not reload. Tap refresh.",
       );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Unable to update sale.");
@@ -743,8 +770,8 @@ export default function Home() {
       setSelectedSale(null);
       setSuccessMessage(
         customersRefreshed
-          ? "Sale cancelled. It is excluded from balances and stock."
-          : "Sale cancelled, but the customer list could not be refreshed. Use Try again to reload it.",
+          ? "Sale cancelled ✓"
+          : "Saved, but the list did not reload. Tap refresh.",
       );
     } catch (error) {
       setFormError(
@@ -802,12 +829,12 @@ export default function Home() {
       setModal(null);
       setSuccessMessage(
         !ledgerRefreshed
-          ? "Payment recorded, but transaction history could not be refreshed. Reopen the customer to reload it."
+          ? "Payment saved ✓ (history did not reload — open the customer again)"
           : customersRefreshed
             ? advanceAdded > 0
-              ? `Payment recorded. Dues cleared and ${formatMoney(advanceAdded)} saved as customer advance.`
-              : "Payment recorded against the customer's pending dues."
-            : "Payment recorded, but the customer list could not be refreshed. Use Try again to reload it.",
+              ? `Payment saved ✓ ${formatMoney(advanceAdded)} kept as advance.`
+              : "Payment saved ✓"
+            : "Saved, but the list did not reload. Tap refresh.",
       );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Unable to record payment.");
@@ -839,8 +866,8 @@ export default function Home() {
       setSelectedCustomer(null);
       setSuccessMessage(
         refreshed
-          ? "Opening balance saved. It is included in dues but not counted as a sale or new collection."
-          : "Opening balance saved, but the customer list could not be refreshed. Use Refresh to reload it.",
+          ? "Old balance saved ✓"
+          : "Saved, but the list did not reload. Tap refresh.",
       );
     } catch (error) {
       setFormError(
@@ -895,14 +922,11 @@ export default function Home() {
         <section className="w-full max-w-[430px] rounded-[28px] border border-[#e9ebe6] bg-white p-8 shadow-[0_20px_70px_rgba(28,43,34,0.08)] sm:p-10">
           <BrandMark />
           <div className="mt-10">
-            <span className="text-xs font-semibold uppercase tracking-[0.18em] text-[#77837a]">
-              Admin workspace
-            </span>
-            <h1 className="mt-2 text-3xl font-semibold tracking-[-0.04em]">
+            <h1 className="text-3xl font-bold tracking-[-0.04em]">
               Welcome back
             </h1>
             <p className="mt-2 text-sm leading-6 text-[#7b847e]">
-              Sign in to manage your cane sugar sales and customer accounts.
+              Sign in to see your sales and dues.
             </p>
           </div>
           {configured ? (
@@ -916,7 +940,7 @@ export default function Home() {
                   required
                   value={email}
                   onChange={(event) => setEmail(event.target.value)}
-                  placeholder="you@business.com"
+                  placeholder="Email"
                 />
               </label>
               <label className="block text-sm font-medium text-[#354139]">
@@ -928,18 +952,15 @@ export default function Home() {
                   required
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
-                  placeholder="Enter your password"
+                  placeholder="Password"
                 />
               </label>
               {authError && <ErrorNotice>{authError}</ErrorNotice>}
               <button className={`${primaryButton} w-full`} disabled={authBusy}>
                 {authBusy ? <LoaderCircle className="animate-spin" size={17} /> : null}
-                Sign in securely
+                Sign in
               </button>
-              <p className="text-center text-xs leading-5 text-[#8b938d]">
-                Admin accounts are created in your Supabase project. Public sign-up
-                is not enabled.
-              </p>
+
             </form>
           ) : (
             <div className="mt-8">
@@ -960,9 +981,10 @@ export default function Home() {
               </p>
             </div>
           )}
-          <div className="mt-9 border-t border-[#eef0eb] pt-5 text-xs text-[#909890]">
-            Protected by Supabase authentication and row-level security.
-          </div>
+          <p className="mt-8 flex items-center gap-1.5 text-xs text-[#909890]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#6da57a]" />
+            Your data is private and safe
+          </p>
         </section>
       </main>
     );
@@ -1012,9 +1034,9 @@ export default function Home() {
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-[#598365] shadow-sm">
               <CircleHelp size={18} />
             </div>
-            <p className="mt-3 text-sm font-semibold text-[#2d3c32]">Need a hand?</p>
+            <p className="mt-3 text-sm font-semibold text-[#2d3c32]">Tip</p>
             <p className="mt-1 text-xs leading-5 text-[#818b83]">
-              Keep your daily sales and customer balances up to date in one place.
+              Save every sale and payment the same day.
             </p>
           </div>
           <button
@@ -1030,54 +1052,49 @@ export default function Home() {
       </aside>
 
       <main className="min-h-screen lg:pl-[252px]">
-        <header className="sticky top-0 z-20 border-b border-[#e9ebe6] bg-[#f7f7f3]/85 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] backdrop-blur-xl sm:px-8 sm:py-4 lg:px-10">
-          <div className="mx-auto flex max-w-[1440px] items-center justify-between">
-            <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-20 border-b border-[#e9ebe6]/80 bg-[#f7f7f3]/85 px-4 pb-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] backdrop-blur-xl sm:px-8 sm:py-4 lg:px-10">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
                 aria-label="Open navigation"
-                className="-ml-2 flex h-11 w-11 items-center justify-center rounded-xl text-[#56645a] hover:bg-white active:bg-white lg:hidden"
+                className="-ml-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#56645a] hover:bg-white active:bg-white lg:hidden"
                 onClick={() => setMobileMenu(true)}
               >
-                <Menu size={20} />
+                <Menu size={21} />
               </button>
-              <div>
-                <p className="hidden text-xs text-[#828b84] sm:block">Karumbu Sakkarai · Admin</p>
-                <h1 className="mt-0.5 text-lg font-semibold tracking-[-0.03em] sm:text-xl">
-                  கரும்பு சர்க்கரை - Admin
+              <div className="min-w-0">
+                <h1 className="truncate text-[17px] font-bold tracking-[-0.02em] text-[#1f2f25] sm:text-xl">
+                  கரும்பு சர்க்கரை
                 </h1>
-                <p className="mt-0.5 hidden text-xs text-[#828b84] sm:block">
-                  Daily Packet Sales &amp; Customer Ledger
+                <p className="hidden text-xs text-[#828b84] sm:block">
+                  Sales, dues &amp; stock
                 </p>
               </div>
             </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                aria-label="Refresh all data"
-                title="Refresh customers, sales, and stock"
-                className={`${secondaryButton} !w-10 !px-0`}
-                disabled={dataLoading || salesHistoryLoading || stockLoading}
-                onClick={() => void refreshSaleData()}
-              >
-                <RefreshCw
-                  size={16}
-                  className={dataLoading ? "animate-spin" : ""}
-                />
-              </button>
-            </div>
+            <button
+              type="button"
+              aria-label="Refresh all data"
+              title="Refresh"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#e2e6df] bg-white text-[#47574b] shadow-sm transition active:scale-95 disabled:opacity-60"
+              disabled={dataLoading || salesHistoryLoading || stockLoading}
+              onClick={() => void refreshSaleData()}
+            >
+              <RefreshCw
+                size={17}
+                className={dataLoading || salesHistoryLoading || stockLoading ? "animate-spin" : ""}
+              />
+            </button>
           </div>
         </header>
 
-        <div className="mx-auto max-w-[1440px] px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] pt-5 sm:px-8 sm:pt-9 lg:px-10 lg:pb-12">
+        <div className="mx-auto max-w-[1440px] px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] pt-4 sm:px-8 sm:pt-8 lg:px-10 lg:pb-12">
           {activeCustomer ? (
             <CustomerProfilePage
               customer={activeCustomer}
               entries={ledger}
               loading={ledgerLoading}
               error={formError}
-              notice={successMessage}
-              onDismissNotice={() => setSuccessMessage("")}
               onBack={closeCustomerPage}
               onReceivePayment={() => openModal("payment", activeCustomer)}
               onNewSale={() => openModal("sale", activeCustomer)}
@@ -1085,46 +1102,14 @@ export default function Home() {
             />
           ) : (
             <>
-          <section
-            id="overview"
-            className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end"
-          >
-            <div>
-              <h2 className="text-2xl font-semibold tracking-[-0.04em] sm:mt-2 sm:text-[34px]">
-                {activeTab === "overview" && "Dashboard"}
-                {activeTab === "customers" && "Customer Directory & Balances"}
-                {activeTab === "payments" && "Payments & Due Ledger"}
-                {activeTab === "sales" && "Sales & Management"}
-                {activeTab === "stock" && "Packet Stock & Inventory"}
-              </h2>
-              <p className="mt-1.5 hidden max-w-xl text-sm leading-6 text-[#7b847e] sm:block">
-                {activeTab === "overview" && "Daily sales, collections, pending balances, monthly sales, and stock at a glance."}
-                {activeTab === "customers" && "Search customer records, add new customers, and collect pending dues."}
-                {activeTab === "payments" && "Track customer-wise dues, receive full or partial payments, manage opening balances and advances, and send WhatsApp reminders."}
-                {activeTab === "sales" && "Record KG or packet sales, take cash or UPI payments, apply discounts, and manage the full sales history."}
-                {activeTab === "stock" && "See how many packets you stocked, how many sold, and how much stock is left in hand."}
-              </p>
-            </div>
-          </section>
-
-
-          {successMessage && (
-            <div className="mt-6 flex items-center justify-between rounded-xl border border-[#dceade] bg-[#f0f7f0] px-4 py-3 text-sm text-[#356347]">
-              <span className="flex items-center gap-2">
-                <Check size={17} />
-                {successMessage}
-              </span>
-              <button
-                type="button"
-                aria-label="Dismiss notification"
-                onClick={() => setSuccessMessage("")}
-              >
-                <X size={17} />
-              </button>
-            </div>
+          {activeTab !== "overview" && (
+            <h2 className="text-2xl font-bold tracking-[-0.035em] text-[#1f2f25] sm:text-[32px]">
+              {NAV_ITEMS.find((item) => item.tab === activeTab)?.title}
+            </h2>
           )}
+
           {dataError && (
-            <div className="mt-6 flex flex-col gap-3 rounded-xl border border-[#f0d9d4] bg-[#fff6f3] px-4 py-3 text-sm text-[#a64836] sm:flex-row sm:items-center sm:justify-between">
+            <div className="mb-4 mt-4 flex flex-col gap-2 rounded-2xl border border-[#f0d9d4] bg-[#fff6f3] px-4 py-3 text-sm text-[#a64836] first:mt-0 sm:flex-row sm:items-center sm:justify-between">
               <span>{dataError}</span>
               <button
                 type="button"
@@ -1137,99 +1122,102 @@ export default function Home() {
           )}
 
           {activeTab === "overview" && (
-            <section aria-label="Dashboard" className="mt-8 space-y-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-lg font-semibold tracking-[-0.025em] text-[#29382e]">
-                      Business overview
-                    </h2>
-                    <span className="rounded-full bg-[#edf4eb] px-2.5 py-0.5 text-xs font-medium text-[#40684b]">
-                      Live metrics
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs text-[#838c85]">
-                    Today&apos;s sales, collections, outstanding balances, and
-                    monthly performance.
+            <section aria-label="Dashboard" className="space-y-4 sm:space-y-5">
+              <div className="relative overflow-hidden rounded-[26px] bg-gradient-to-br from-[#2f6b4b] via-[#285d42] to-[#1d4631] p-5 text-white shadow-[0_18px_40px_rgba(40,93,66,0.28)] sm:p-7">
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -right-16 -top-20 h-56 w-56 rounded-full bg-white/10 blur-2xl"
+                />
+                <div className="relative flex items-center justify-between gap-3">
+                  <p className="text-sm font-medium text-white/80">
+                    {businessDate === today() ? "Today's sales" : "Sales on this day"}
                   </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <label className="flex items-center text-xs font-medium text-[#69766c]">
-                    Business date
+                  <label className="relative flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-white/15 px-3 text-xs font-semibold text-white backdrop-blur transition active:scale-95">
+                    <Calendar size={14} />
+                    {businessDate === today() ? "Today" : formatBusinessDate(businessDate)}
+                    <ChevronDown size={14} />
                     <input
-                      className="ml-2 h-9 rounded-lg border border-[#e2e6df] bg-white px-2.5 text-sm font-medium text-[#34443a] outline-none transition focus:border-[#8eae94] focus:ring-2 focus:ring-[#e7f0e7]"
+                      aria-label="Choose date"
+                      className="absolute inset-0 cursor-pointer opacity-0"
                       type="date"
                       value={businessDate}
-                      onChange={(event) => setBusinessDate(event.target.value)}
+                      max={today()}
+                      onChange={(event) =>
+                        setBusinessDate(event.target.value || today())
+                      }
                     />
                   </label>
-                  {businessDate !== today() && (
-                    <button
-                      type="button"
-                      onClick={() => setBusinessDate(today())}
-                      className="h-9 rounded-lg border border-[#e2e6df] bg-white px-2.5 text-xs font-semibold text-[#285d42] transition hover:bg-[#edf4eb]"
-                    >
-                      Today
-                    </button>
-                  )}
+                </div>
+                <p className="relative mt-2 text-[40px] font-bold leading-none tracking-[-0.04em] tabular-nums sm:text-5xl">
+                  {formatMetric(dailySales, dataLoading, dataStale)}
+                </p>
+                <div className="relative mt-5 grid grid-cols-2 gap-3">
+                  <div className="rounded-2xl bg-white/12 px-3.5 py-3 backdrop-blur">
+                    <p className="text-xs font-medium text-white/75">Money received</p>
+                    <p className="mt-1 text-lg font-bold tabular-nums">
+                      {formatMetric(dailyCollection, dataLoading, dataStale)}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl bg-white/12 px-3.5 py-3 backdrop-blur">
+                    <p className="truncate text-xs font-medium text-white/75">
+                      {monthLabel} sales
+                    </p>
+                    <p className="mt-1 text-lg font-bold tabular-nums">
+                      {formatMetric(monthlySales, dataLoading, dataStale)}
+                    </p>
+                  </div>
+                </div>
+                {businessDate !== today() && (
+                  <button
+                    type="button"
+                    onClick={() => setBusinessDate(today())}
+                    className="relative mt-3 text-xs font-semibold text-white/85 underline underline-offset-4"
+                  >
+                    Back to today
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 sm:gap-4">
+                <button
+                  type="button"
+                  onClick={() => goToTab("payments")}
+                  className="rounded-[22px] border border-[#f1dcd7] bg-white p-4 text-left shadow-[0_1px_2px_rgba(25,45,32,0.04)] transition active:scale-[0.98] sm:p-5"
+                >
+                  <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-red-50 text-red-600">
+                    <IndianRupee size={18} />
+                  </span>
+                  <p className="mt-3 text-xs font-semibold text-[#7a847d]">
+                    Due to collect
+                  </p>
+                  <p className="mt-0.5 truncate text-xl font-bold tracking-[-0.03em] text-red-600 tabular-nums">
+                    {formatMetric(dashboardData?.outstanding, dataLoading, dataStale)}
+                  </p>
+                  <p className="mt-1 text-xs text-[#8a948c]">
+                    {dashboardData?.dueCustomerCount != null && !dataStale
+                      ? `${dashboardData.dueCustomerCount} customer${dashboardData.dueCustomerCount === 1 ? "" : "s"}`
+                      : "\u00a0"}
+                  </p>
+                </button>
+                <div className="rounded-[22px] border border-[#d9e8f1] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5">
+                  <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
+                    <Wallet size={18} />
+                  </span>
+                  <p className="mt-3 text-xs font-semibold text-[#7a847d]">
+                    Advance with us
+                  </p>
+                  <p className="mt-0.5 truncate text-xl font-bold tracking-[-0.03em] text-sky-700 tabular-nums">
+                    {formatMetric(dashboardData?.totalAdvance, dataLoading, dataStale)}
+                  </p>
+                  <p className="mt-1 text-xs text-[#8a948c]">Extra paid by customers</p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5 [&>*:first-child]:col-span-2 xl:[&>*:first-child]:col-span-1">
-                <SummaryCard
-                  label="Today's Sales"
-                  value={formatMetric(dailySales, dataLoading, dataStale)}
-                  detail={`Sales recorded on ${formatBusinessDate(businessDate)}`}
-                  icon={<Package size={19} />}
-                  accent="amber"
-                />
-                <SummaryCard
-                  label="Today's Collection"
-                  value={formatMetric(
-                    dailyCollection,
-                    dataLoading,
-                    dataStale,
-                  )}
-                  detail={`Collections received on ${formatBusinessDate(businessDate)}`}
-                  icon={<Banknote size={19} />}
-                  accent="emerald"
-                />
-                <SummaryCard
-                  label="Total Pending Balance"
-                  value={formatMetric(
-                    dashboardData?.outstanding,
-                    dataLoading,
-                    dataStale,
-                  )}
-                  detail="All-time outstanding across customers"
-                  icon={<IndianRupee size={19} />}
-                  accent="red"
-                />
-                <SummaryCard
-                  label="Customer Advances"
-                  value={formatMetric(
-                    dashboardData?.totalAdvance,
-                    dataLoading,
-                    dataStale,
-                  )}
-                  detail="Extra paid, kept for future purchases"
-                  icon={<Wallet size={19} />}
-                  accent="green"
-                />
-                <SummaryCard
-                  label={`${monthLabel} Sales`}
-                  value={formatMetric(monthlySales, dataLoading, dataStale)}
-                  detail="Billed sales for the current month"
-                  icon={<Calendar size={19} />}
-                  accent="green"
-                />
-              </div>
-
-              <div className="grid gap-5 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)]">
+              <div className="grid gap-4 sm:gap-5 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)]">
                 <StockAlerts
                   data={stock}
                   loading={stockLoading}
-                  onManage={() => setActiveTab("stock")}
+                  onManage={() => goToTab("stock")}
                 />
                 <DashboardTransactions
                   sales={dashboardData?.recentSales ?? []}
@@ -1239,135 +1227,87 @@ export default function Home() {
                     dashboardData?.salesComplete &&
                       dashboardData?.paymentsComplete,
                   )}
-                  onViewAll={() => setActiveTab("sales")}
+                  onViewAll={() => goToTab("sales")}
                 />
               </div>
-
-              <p className="text-xs leading-5 text-[#838c85]">
-                Date convention: device local business date. Today&apos;s Sales
-                reflects sales booked on the selected date; Today&apos;s
-                Collection includes spot payments received at sale time plus
-                standalone payments received on that date.
-              </p>
             </section>
           )}
 
           {activeTab === "customers" && (
-            <section id="customers" className="mt-8">
-            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-lg font-semibold tracking-[-0.025em]">Customers</h3>
-                  <span className="rounded-full bg-[#e9eee8] px-2 py-0.5 text-xs font-semibold text-[#607165]">
-                    {dataStale || dashboardData?.totalCustomers == null
-                      ? "—"
-                      : dashboardData.totalCustomers}
-                  </span>
-                </div>
-                <p className="mt-1 text-sm text-[#838c85]">
-                  Keep track of your customer book and pending dues.
-                </p>
+            <section id="customers" className="mt-4 sm:mt-6">
+            <div className="flex gap-2">
+              <div className="relative flex-1 lg:max-w-md">
+                <Search
+                  size={17}
+                  className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#959d96]"
+                />
+                <input
+                  type="search"
+                  className="h-12 w-full rounded-2xl border border-[#e5e8e1] bg-white pl-10 pr-10 text-sm shadow-[0_1px_2px_rgba(25,45,32,0.04)] outline-none placeholder:text-[#a0a79f] focus:border-[#9ab59e] focus:ring-2 focus:ring-[#e7f0e7]"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="Search name or phone"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setQuery("")}
+                    className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-[#9aa49d] hover:bg-[#f0f3ee]"
+                  >
+                    <X size={15} />
+                  </button>
+                )}
               </div>
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                {/* Search Bar with clear button */}
-                <div className="relative min-w-[200px] flex-1 sm:min-w-[280px]">
-                  <Search
-                    size={16}
-                    className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#959d96]"
-                  />
-                  <input
-                    className="h-10 w-full rounded-xl border border-[#e5e8e1] bg-white pl-10 pr-9 text-sm outline-none placeholder:text-[#a0a79f] focus:border-[#9ab59e] focus:ring-2 focus:ring-[#e7f0e7]"
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    placeholder="Search by customer name, phone, or area…"
-                  />
-                  {query && (
-                    <button
-                      type="button"
-                      aria-label="Clear search"
-                      onClick={() => setQuery("")}
-                      className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-[#9aa49d] hover:bg-[#f0f3ee] hover:text-[#334237]"
-                    >
-                      <X size={14} />
-                    </button>
-                  )}
-                </div>
-
-                {/* Status Filter Pills */}
-                <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[#e5e9e2] bg-[#f8faf7] p-1">
-                  <button
-                    type="button"
-                    onClick={() => setStatusFilter("all")}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold transition ${
-                      statusFilter === "all"
-                        ? "bg-white text-[#285d42] shadow-sm"
-                        : "text-[#6d7970] hover:text-[#25372c]"
-                    }`}
-                  >
-                    All ({customers.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStatusFilter("due")}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold transition ${
-                      statusFilter === "due"
-                        ? "bg-white text-red-600 shadow-sm"
-                        : "text-[#6d7970] hover:text-red-600"
-                    }`}
-                  >
-                    Due ({statusCounts.due})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStatusFilter("advance")}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold transition ${
-                      statusFilter === "advance"
-                        ? "bg-white text-sky-700 shadow-sm"
-                        : "text-[#6d7970] hover:text-sky-700"
-                    }`}
-                  >
-                    Advance ({statusCounts.advance})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStatusFilter("settled")}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold transition ${
-                      statusFilter === "settled"
-                        ? "bg-white text-emerald-700 shadow-sm"
-                        : "text-[#6d7970] hover:text-emerald-700"
-                    }`}
-                  >
-                    Fully Paid ({statusCounts.settled})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStatusFilter("no-sales")}
-                    className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold transition ${
-                      statusFilter === "no-sales"
-                        ? "bg-white text-[#526356] shadow-sm"
-                        : "text-[#6d7970] hover:text-[#25372c]"
-                    }`}
-                  >
-                    No Sales ({statusCounts["no-sales"]})
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  className={primaryButton}
-                  onClick={() => openModal("customer")}
-                >
-                  <Plus size={16} />
-                  <span>Add Customer</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                className={`${primaryButton} !h-12 !rounded-2xl`}
+                onClick={() => openModal("customer")}
+              >
+                <Plus size={18} />
+                <span className="hidden sm:inline">Add customer</span>
+                <span className="sm:hidden">Add</span>
+              </button>
             </div>
 
-            <div className="mt-5 overflow-hidden rounded-2xl border border-[#e9ebe6] bg-white">
+            <div className="-mx-4 mt-3 flex gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] sm:mx-0 sm:px-0">
+              {(
+                [
+                  ["all", "All", customers.length],
+                  ["due", "Has due", statusCounts.due],
+                  ["advance", "Advance", statusCounts.advance],
+                  ["settled", "Fully paid", statusCounts.settled],
+                  ["no-sales", "No sales yet", statusCounts["no-sales"]],
+                ] as const
+              ).map(([value, label, count]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setStatusFilter(value)}
+                  aria-pressed={statusFilter === value}
+                  className={`flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 text-xs font-semibold transition active:scale-95 ${
+                    statusFilter === value
+                      ? "border-[#285d42] bg-[#285d42] text-white"
+                      : "border-[#e2e6df] bg-white text-[#5f6c63]"
+                  }`}
+                >
+                  {label}
+                  <span
+                    className={`rounded-full px-1.5 text-[11px] ${
+                      statusFilter === value ? "bg-white/20" : "bg-[#f0f3ee]"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-3 overflow-hidden rounded-[22px] border border-[#e9ebe6] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
               {dataLoading && customers.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 px-5 py-14 text-sm text-[#7c867e]">
                   <LoaderCircle size={17} className="animate-spin" />
-                  Loading customer book…
+                  Loading customers…
                 </div>
               ) : visibleCustomers.length === 0 ? (
                 <div className="flex flex-col items-center px-5 py-14 text-center">
@@ -1376,13 +1316,13 @@ export default function Home() {
                   </div>
                   <p className="mt-4 text-sm font-semibold text-[#354139]">
                     {query || statusFilter !== "all"
-                      ? "No matching customers found"
-                      : "Your customer book is empty"}
+                      ? "No customers found"
+                      : "No customers yet"}
                   </p>
                   <p className="mt-1 text-sm text-[#8a938c]">
                     {query || statusFilter !== "all"
-                      ? "Try adjusting your search terms or clearing the filter."
-                      : "Add your first customer to start recording sales."}
+                      ? "Try another name or clear the filter."
+                      : "Add your first customer to start."}
                   </p>
                   {(query || statusFilter !== "all") && (
                     <button
@@ -1393,7 +1333,7 @@ export default function Home() {
                         setStatusFilter("all");
                       }}
                     >
-                      Clear search &amp; filters
+                      Clear filter
                     </button>
                   )}
                   {!query && statusFilter === "all" && (
@@ -1416,10 +1356,10 @@ export default function Home() {
                         <tr className="text-[11px] font-semibold uppercase tracking-[0.13em] text-[#969e97]">
                           <th className="px-5 py-3">Customer Name</th>
                           <th className="px-4 py-3">Contact &amp; Area</th>
-                          <th className="px-4 py-3 text-right">Total Billed</th>
-                          <th className="px-4 py-3 text-right">Total Paid</th>
+                          <th className="px-4 py-3 text-right">Total bills</th>
+                          <th className="px-4 py-3 text-right">Paid</th>
                           <th className="px-4 py-3 text-right">Advance</th>
-                          <th className="px-4 py-3 text-right">Balance / பாக்கி</th>
+                          <th className="px-4 py-3 text-right">Due / பாக்கி</th>
                           <th className="px-4 py-3 text-center">Status</th>
                           <th className="px-5 py-3 text-right">Actions</th>
                         </tr>
@@ -1542,8 +1482,8 @@ export default function Home() {
                     </table>
                   </div>
 
-                  {/* Mobile & Tablet Card Layout */}
-                  <div className="divide-y divide-[#edf0eb] lg:hidden">
+                  {/* Mobile & tablet: simple contact-style list */}
+                  <ul className="divide-y divide-[#f0f2ed] lg:hidden">
                     {visibleCustomers.map((customer) => {
                       const hasDue =
                         customer.pending_balance !== null &&
@@ -1551,131 +1491,66 @@ export default function Home() {
                       const hasAdvance =
                         customer.advance_balance !== null &&
                         customer.advance_balance > 0;
-                      const isSettled =
-                        customer.total_billed !== null &&
-                        customer.total_billed > 0 &&
-                        customer.pending_balance === 0 &&
-                        !hasAdvance;
-
+                      const isSettled = matchesCustomerStatus(customer, "settled");
                       return (
-                        <div
-                          key={customer.id}
-                          onClick={() => openCustomerPage(customer)}
-                          className="cursor-pointer p-4 transition hover:bg-[#fafbf9] sm:p-5"
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-start gap-3">
-                              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#edf3ec] text-sm font-semibold text-[#52755a]">
-                                {customer.name.trim().charAt(0).toUpperCase()}
+                        <li key={customer.id}>
+                          <button
+                            type="button"
+                            onClick={() => openCustomerPage(customer)}
+                            className="flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[#f6f8f4]"
+                          >
+                            <CustomerAvatar name={customer.name} tone={hasDue ? "due" : hasAdvance ? "advance" : "clear"} />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-[15px] font-semibold text-[#25372c]">
+                                {customer.name}
                               </span>
-                              <div>
-                                <h4 className="text-sm font-semibold text-[#25372c]">
-                                  {customer.name}
-                                </h4>
-                                <div className="mt-1 space-y-0.5 text-xs text-[#6e7b71]">
-                                  {customer.phone && (
-                                    <p className="flex items-center gap-1">
-                                      <Phone size={11} className="text-[#96a198]" />
-                                      {customer.phone}
-                                    </p>
-                                  )}
-                                  {customer.address && (
-                                    <p className="flex items-center gap-1">
-                                      <MapPin size={11} className="text-[#96a198]" />
-                                      {customer.address}
-                                    </p>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-                            <div
-                              className="flex items-center gap-1.5"
-                              onClick={(event) => event.stopPropagation()}
-                            >
+                              <span className="mt-0.5 block truncate text-xs text-[#86918a]">
+                                {[customer.phone, customer.address].filter(Boolean).join(" · ") || "No phone"}
+                              </span>
+                            </span>
+                            <span className="shrink-0 text-right">
                               {hasDue ? (
-                                <span className="rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-bold text-red-700">
-                                  Due
-                                </span>
+                                <>
+                                  <span className="block text-[15px] font-bold text-red-600 tabular-nums">
+                                    {formatMoney(customer.pending_balance as number)}
+                                  </span>
+                                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-red-400">
+                                    Due
+                                  </span>
+                                </>
                               ) : hasAdvance ? (
-                                <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-bold text-sky-700">
-                                  Advance
-                                </span>
-                              ) : isSettled ? (
-                                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                                  Paid
-                                </span>
+                                <>
+                                  <span className="block text-[15px] font-bold text-sky-700 tabular-nums">
+                                    {formatMoney(customer.advance_balance as number)}
+                                  </span>
+                                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-sky-500">
+                                    Advance
+                                  </span>
+                                </>
                               ) : (
-                                <span className="rounded-full bg-[#edf0eb] px-2 py-0.5 text-[11px] font-medium text-[#717d74]">
-                                  No Sales
+                                <span
+                                  className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                                    isSettled
+                                      ? "bg-emerald-50 text-emerald-700"
+                                      : "bg-[#f0f3ee] text-[#7a857d]"
+                                  }`}
+                                >
+                                  {isSettled ? "Paid" : "New"}
                                 </span>
                               )}
-                              <CustomerActionsMenu
-                                customer={customer}
-                                triggerClassName="h-11 w-11 border border-[#e6eae3] bg-white shadow-sm"
-                                onDetails={() => openCustomerPage(customer)}
-                                onReceive={() => openModal("payment", customer)}
-                                onLedger={() => openModal("ledger", customer)}
-                                onEdit={() =>
-                                  openModal("edit-customer", customer)
-                                }
-                              />
-                            </div>
-                          </div>
-
-                          {/* Metrics grid for mobile */}
-                          <div className="mt-3.5 grid grid-cols-2 gap-x-3 gap-y-2.5 rounded-xl bg-[#f8faf7] p-3 text-xs sm:grid-cols-4 sm:text-center">
-                            <div>
-                              <span className="block text-[11px] text-[#818d83]">Billed</span>
-                              <span className="mt-0.5 block font-semibold text-[#324036]">
-                                {formatOptionalMoney(customer.total_billed)}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="block text-[11px] text-[#818d83]">Paid</span>
-                              <span className="mt-0.5 block font-semibold text-[#285d42]">
-                                {formatOptionalMoney(customer.total_paid)}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="block text-[11px] text-[#818d83]">Advance</span>
-                              <span
-                                className={`mt-0.5 block font-semibold ${
-                                  hasAdvance
-                                    ? "text-sky-700"
-                                    : "text-[#8f9891]"
-                                }`}
-                              >
-                                {hasAdvance
-                                  ? formatMoney(customer.advance_balance as number)
-                                  : "—"}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="block text-[11px] text-[#818d83]">Balance</span>
-                              <span
-                                className={`mt-0.5 block font-bold ${
-                                  hasDue
-                                    ? "text-red-600"
-                                    : "text-emerald-700"
-                                }`}
-                              >
-                                {formatOptionalMoney(customer.pending_balance)}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
+                            </span>
+                          </button>
+                        </li>
                       );
                     })}
-                  </div>
+                  </ul>
                 </>
               )}
               <div className="flex items-center justify-between border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
                 <span>
                   {dataStale
-                    ? `Showing ${visibleCustomers.length} customers from the last successful refresh`
-                    : dashboardData && !dashboardData.customersComplete
-                    ? `Showing ${visibleCustomers.length} customers; full customer count unavailable`
-                    : `Showing ${visibleCustomers.length} of ${dashboardData?.totalCustomers ?? 0} customers`}
+                    ? `${visibleCustomers.length} customers (old data, refresh to update)`
+                    : `${visibleCustomers.length} of ${dashboardData?.totalCustomers ?? customers.length} customers`}
                 </span>
                 {dataLoading && (
                   <LoaderCircle size={14} className="animate-spin text-[#78927d]" />
@@ -1695,7 +1570,6 @@ export default function Home() {
               onRefresh={() => void refreshCustomers()}
               onReceivePayment={(customer) => openModal("payment", customer)}
               onViewLedger={(customer) => openLedger(customer, "all")}
-              onViewPurchases={(customer) => openLedger(customer, "sale")}
               onReminder={(customer) => openModal("reminder", customer)}
               onOpeningBalance={(customer) =>
                 openModal("opening-balance", customer)
@@ -1714,40 +1588,28 @@ export default function Home() {
           )}
 
           {activeTab === "sales" && (
-            <div className="mt-8 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#e8ece5] bg-white p-5 shadow-[0_2px_8px_rgba(24,40,30,0.03)]">
-                <div>
-                  <h3 className="text-lg font-semibold tracking-[-0.025em] text-[#29382e]">
-                    Sales &amp; Management
-                  </h3>
-                  <p className="mt-1 max-w-2xl text-xs leading-5 text-[#838c85]">
-                    Record KG or packet sales, take cash or UPI payments, collect
-                    full or partial amounts, apply discounts, and manage the full
-                    sales history.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className={secondaryButton}
-                    onClick={() => void refreshSalesHistory()}
-                    disabled={salesHistoryLoading}
-                  >
-                    <RefreshCw
-                      size={15}
-                      className={salesHistoryLoading ? "animate-spin" : ""}
-                    />
-                    Refresh
-                  </button>
-                  <button
-                    type="button"
-                    className={primaryButton}
-                    onClick={() => openModal("sale")}
-                  >
-                    <Plus size={16} />
-                    New Sale
-                  </button>
-                </div>
+            <div className="mt-4 space-y-4 sm:mt-6">
+              <div className="hidden justify-end gap-2 lg:flex">
+                <button
+                  type="button"
+                  className={secondaryButton}
+                  onClick={() => void refreshSalesHistory()}
+                  disabled={salesHistoryLoading}
+                >
+                  <RefreshCw
+                    size={15}
+                    className={salesHistoryLoading ? "animate-spin" : ""}
+                  />
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  className={primaryButton}
+                  onClick={() => openModal("sale")}
+                >
+                  <Plus size={16} />
+                  New sale
+                </button>
               </div>
 
               <SalesManagement
@@ -1766,7 +1628,7 @@ export default function Home() {
             </>
           )}
 
-          <footer className="mt-8 flex flex-col gap-2 border-t border-[#e7eae4] pt-5 text-xs text-[#929a93] sm:flex-row sm:items-center sm:justify-between">
+          <footer className="mt-8 hidden flex-col gap-2 lg:flex border-t border-[#e7eae4] pt-5 text-xs text-[#929a93] sm:flex-row sm:items-center sm:justify-between">
             <span>Simple books. Strong roots.</span>
             <span className="flex items-center gap-1.5">
               <span className="h-1.5 w-1.5 rounded-full bg-[#6da57a]" />
@@ -1775,6 +1637,26 @@ export default function Home() {
           </footer>
         </div>
       </main>
+
+      {successMessage && !modal && (
+        <div
+          role="status"
+          className="toast-in fixed inset-x-4 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-start gap-3 rounded-2xl bg-[#1f3a2b] px-4 py-3.5 text-sm font-medium text-white shadow-[0_16px_40px_rgba(15,30,20,0.35)] lg:bottom-6"
+        >
+          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#6fcf8f] text-[#123020]">
+            <Check size={13} strokeWidth={3} />
+          </span>
+          <span className="flex-1 leading-5">{successMessage}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            className="-m-1 p-1 text-white/70"
+            onClick={() => setSuccessMessage("")}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
 
       <nav
         aria-label="Primary"
@@ -2197,7 +2079,7 @@ function CustomerDetailsView({
         <div className="mt-4 grid grid-cols-2 gap-2 border-t border-[#e2e7e0] pt-3 text-center sm:grid-cols-4 sm:gap-3">
           <div className="rounded-xl bg-white p-2.5 shadow-sm">
             <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Total Billed
+              Total bills
             </span>
             <span className="mt-1 block text-sm font-semibold text-[#25372c]">
               {formatOptionalMoney(customer.total_billed)}
@@ -2205,7 +2087,7 @@ function CustomerDetailsView({
           </div>
           <div className="rounded-xl bg-white p-2.5 shadow-sm">
             <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Total Paid
+              Total paid
             </span>
             <span className="mt-1 block text-sm font-semibold text-[#285d42]">
               {formatOptionalMoney(customer.total_paid)}
@@ -2213,7 +2095,7 @@ function CustomerDetailsView({
           </div>
           <div className="rounded-xl bg-white p-2.5 shadow-sm">
             <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Outstanding Due
+              Due now
             </span>
             <span
               className={`mt-1 block text-sm font-bold ${
@@ -2227,7 +2109,7 @@ function CustomerDetailsView({
           </div>
           <div className="rounded-xl bg-white p-2.5 shadow-sm">
             <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Advance Credit
+              Advance
             </span>
             <span
               className={`mt-1 block text-sm font-bold ${
@@ -2282,7 +2164,7 @@ function CustomerDetailsView({
       <div>
         <div className="mb-2.5 flex items-center justify-between">
           <h4 className="text-xs font-semibold uppercase tracking-wider text-[#68766c]">
-            Transaction History ({entries.length})
+            History ({entries.length})
           </h4>
           <span className="text-xs text-[#8e9891]">
             {salesEntries.length} sales · {paymentEntries.length} payments
@@ -2292,31 +2174,23 @@ function CustomerDetailsView({
         {loading ? (
           <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-[#e0e5dd] py-10 text-sm text-[#7c867e]">
             <LoaderCircle size={17} className="animate-spin" />
-            Loading transaction history…
+            Loading history…
           </div>
         ) : entries.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#dfe5dc] py-8 text-center">
             <ShoppingBag className="mx-auto text-[#8ca18d]" size={22} />
-            <p className="mt-2 text-sm font-semibold text-[#405046]">No transactions recorded</p>
-            <p className="mt-1 text-xs text-[#8a938c]">
-              Sales and payments recorded for this customer will appear here.
-            </p>
+            <p className="mt-2 text-sm font-semibold text-[#405046]">Nothing here yet</p>
           </div>
         ) : (
-          <div className="max-h-[300px] overflow-y-auto rounded-xl border border-[#e8ece5] bg-white">
-            <table className="w-full text-left text-xs">
+          <div className="max-h-[300px] overflow-auto rounded-xl border border-[#e8ece5] bg-white">
+            <table className="w-full min-w-[520px] text-left text-xs">
               <thead className="sticky top-0 border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
                 <tr>
                   <th className="px-3.5 py-2.5">Date</th>
-                  <th className="px-3 py-2.5">Type &amp; Description</th>
-                  <th className="px-3 py-2.5 text-right">Debit</th>
-                  <th className="px-3 py-2.5 text-right">Credit</th>
-                  <th className="px-3.5 py-2.5 text-right">
-                    Balance
-                    <span className="ml-1 font-normal normal-case tracking-normal text-[#a7afa9]">
-                      (due − / advance +)
-                    </span>
-                  </th>
+                  <th className="px-3 py-2.5">Details</th>
+                  <th className="px-3 py-2.5 text-right">Bill</th>
+                  <th className="px-3 py-2.5 text-right">Paid</th>
+                  <th className="px-3.5 py-2.5 text-right">Balance</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0eb]">
@@ -2490,7 +2364,7 @@ function StockPage({
             )}
           </div>
           <p className="mt-1 text-sm text-[#838c85]">
-            Stock added, packets sold, and what is left in hand.
+            What came in, what was sold, what is left.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -2551,14 +2425,14 @@ function StockPage({
         <StockStat
           label="Total Stocked"
           value={`${formatStockQty(data?.totalStockedPackets ?? 0, false)} packets`}
-          detail="All-time packets added to stock"
+          detail="All stock added so far"
           icon={<PackagePlus size={16} />}
           tone="amber"
         />
         <StockStat
           label="Total Sold"
           value={`${formatStockQty(data?.totalSoldPackets ?? 0, false)} packets`}
-          detail="Packets sold since stock tracking started"
+          detail="All sold so far"
           icon={<ShoppingBag size={16} />}
           tone="neutral"
         />
@@ -2663,7 +2537,7 @@ function StockPage({
                 </div>
                 <div>
                   <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-                    Sold since tracking
+                    Sold
                   </span>
                   <span className="mt-0.5 block font-semibold text-[#405046]">
                     {formatStockQty(sold, meta.isBulk)} {meta.unitLabel}
@@ -2673,14 +2547,14 @@ function StockPage({
 
               <p className="mt-3 rounded-lg bg-[#f7faf5] px-2.5 py-2 text-xs leading-4 text-[#6f7d72]">
                 {lastUnitEntry
-                  ? `Since last update: ${formatStockQty(
+                  ? `Last added ${formatStockQty(
                       Number(lastUnitEntry.quantity),
                       meta.isBulk,
-                    )} ${meta.unitLabel} added and ${formatStockQty(
+                    )} ${meta.unitLabel} · ${formatStockQty(
                       soldSince,
                       meta.isBulk,
-                    )} ${meta.unitLabel} sold.`
-                  : "Add a stock entry to start tracking this packet size."}
+                    )} sold after that`
+                  : "No stock added yet."}
               </p>
             </div>
           );
@@ -2694,7 +2568,7 @@ function StockPage({
               Stock Update History
             </h3>
             <p className="mt-0.5 text-xs text-[#8d968e]">
-              Every stock addition, with sales since that update.
+              Each time stock was added.
             </p>
           </div>
           <span className="rounded-full bg-[#edf2eb] px-2.5 py-1 text-xs font-semibold text-[#52685a]">
@@ -2808,8 +2682,7 @@ function StockPage({
           </>
         )}
         <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs leading-5 text-[#8d968e]">
-          Sold quantities come from recorded sales. Current stock = total stock
-          added − quantity sold since tracking started.
+          Stock left = stock added − sold.
         </div>
       </div>
     </section>
@@ -2890,8 +2763,6 @@ function CustomerProfilePage({
   entries,
   loading,
   error,
-  notice,
-  onDismissNotice,
   onBack,
   onReceivePayment,
   onNewSale,
@@ -2901,8 +2772,6 @@ function CustomerProfilePage({
   entries: LedgerEntry[];
   loading: boolean;
   error: string;
-  notice: string;
-  onDismissNotice: () => void;
   onBack: () => void;
   onReceivePayment: () => void;
   onNewSale: () => void;
@@ -2925,8 +2794,6 @@ function CustomerProfilePage({
   const whatsappHref = getWhatsAppUrl(customer);
   const salesCount = entries.filter((entry) => entry.kind === "sale").length;
   const paymentCount = entries.filter((entry) => entry.kind === "payment").length;
-  const lastPurchase = entries.find((entry) => entry.kind === "sale");
-  const lastPayment = entries.find((entry) => entry.kind === "payment");
   const totalObligation =
     (customer.total_billed ?? 0) + (customer.opening_balance ?? 0);
   const paidPercent =
@@ -2940,331 +2807,215 @@ function CustomerProfilePage({
         )
       : null;
 
-  const history = useMemo(() => {
-    const ascending = [...entries].sort(
-      (left, right) =>
-        left.date.localeCompare(right.date) ||
-        left.created_at.localeCompare(right.created_at),
-    );
-    let running = 0;
-    const rows = ascending.map((entry) => {
-      running += entry.debit - entry.credit;
-      return { entry, running };
-    });
-    return rows.reverse();
-  }, [entries]);
+  // fetchCustomerLedger already returns newest first with the running balance.
+  const history = useMemo(
+    () => entries.map((entry) => ({ entry, running: entry.balance })),
+    [entries],
+  );
+
+  const opening = customer.opening_balance ?? 0;
+  const actionClass =
+    "flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#e6eae3] bg-white py-3 text-xs font-semibold text-[#3f4f44] shadow-[0_1px_2px_rgba(25,45,32,0.04)] transition active:scale-95 disabled:opacity-40";
 
   return (
     <div>
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex items-center gap-1.5 rounded-lg py-1 pr-2 text-sm font-semibold text-[#6d7970] transition hover:text-[#285d42]"
+        className="-ml-1 inline-flex h-10 items-center gap-1.5 rounded-full pr-3 text-sm font-semibold text-[#5f6c63] transition active:bg-white"
       >
-        <ArrowLeft size={16} />
-        Back to customers
+        <ArrowLeft size={18} />
+        Customers
       </button>
 
-      <section className="mt-4 overflow-hidden rounded-2xl border border-[#e8ece5] bg-white shadow-[0_2px_8px_rgba(24,40,30,0.03)]">
-        <div className="flex flex-col gap-4 border-b border-[#eef0eb] bg-[#f8faf7] p-5 sm:flex-row sm:items-start sm:justify-between sm:p-6">
-          <div className="flex items-start gap-4">
-            <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[#285d42] text-xl font-bold text-white shadow-sm">
-              {customer.name.trim().charAt(0).toUpperCase()}
-            </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xl font-semibold tracking-[-0.03em] text-[#25372c] sm:text-2xl">
-                  {customer.name}
-                </h2>
-                {hasDue ? (
-                  <span className="rounded-md bg-red-100 px-2 py-0.5 text-xs font-semibold text-red-700">
-                    Due Pending
-                  </span>
-                ) : hasAdvance ? (
-                  <span className="rounded-md bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-700">
-                    Advance {formatMoney(customer.advance_balance as number)}
-                  </span>
-                ) : isSettled ? (
-                  <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">
-                    Fully Paid
-                  </span>
-                ) : (
-                  <span className="rounded-md bg-[#edf0eb] px-2 py-0.5 text-xs font-medium text-[#647167]">
-                    No Sales
-                  </span>
-                )}
-              </div>
-              <div className="mt-2 flex flex-col gap-1 text-xs text-[#606d63] sm:flex-row sm:flex-wrap sm:gap-x-4">
-                <span className="flex items-center gap-1.5">
-                  <Phone size={13} className="text-[#89978c]" />
-                  {customer.phone || (
-                    <span className="italic text-[#9aa49d]">No phone</span>
-                  )}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <MapPin size={13} className="text-[#89978c]" />
-                  {customer.address || (
-                    <span className="italic text-[#9aa49d]">No area</span>
-                  )}
-                </span>
-                <span className="flex items-center gap-1.5 text-xs text-[#8e9891]">
-                  <Calendar size={13} className="text-[#a0aaa2]" />
-                  Customer since {formatDate(customer.created_at)}
-                </span>
-              </div>
-            </div>
+      <section className="mt-2 overflow-hidden rounded-[26px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
+        <div className="flex items-center gap-3.5 p-4 sm:p-6">
+          <CustomerAvatar
+            name={customer.name}
+            size="lg"
+            tone={hasDue ? "due" : hasAdvance ? "advance" : "clear"}
+          />
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-xl font-bold tracking-[-0.03em] text-[#1f2f25] sm:text-2xl">
+              {customer.name}
+            </h2>
+            <p className="mt-0.5 truncate text-sm text-[#7d887f]">
+              {[customer.phone, customer.address].filter(Boolean).join(" · ") ||
+                "No phone or area saved"}
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={onEditCustomer}
-            className={`${secondaryButton} !h-9 !px-3 text-xs`}
-          >
-            <Edit size={13} />
-            Edit Profile
-          </button>
+          <IconAction label="Edit customer" onClick={onEditCustomer}>
+            <Edit size={17} />
+          </IconAction>
         </div>
 
-        <div className="grid gap-3 p-5 sm:grid-cols-4 sm:p-6">
-          <div className="rounded-xl border border-[#eef0eb] bg-[#fbfcfa] p-4">
-            <span className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#87928a]">
-              <Package size={13} />
-              Total Billed
-            </span>
-            <p className="mt-2 text-xl font-bold tracking-[-0.03em] text-[#25372c] sm:text-2xl">
-              {formatOptionalMoney(customer.total_billed)}
-            </p>
-            <p className="mt-1 text-xs text-[#939c95]">
-              வாங்கியது · {salesCount} sales
-              {(customer.opening_balance ?? 0) > 0 && (
-                <span className="block text-[#9a6133]">
-                  Previous due {formatMoney(customer.opening_balance ?? 0)}
-                </span>
-              )}
-            </p>
-          </div>
-          <div className="rounded-xl border border-[#e3ede3] bg-[#f6faf5] p-4">
-            <span className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#6f8a76]">
-              <Banknote size={13} />
-              Total Paid
-            </span>
-            <p className="mt-2 text-xl font-bold tracking-[-0.03em] text-[#285d42] sm:text-2xl">
-              {formatOptionalMoney(customer.total_paid)}
-            </p>
-            <p className="mt-1 text-xs text-[#7d9483]">
-              செலுத்தியது · {paymentCount} due payments
-            </p>
-          </div>
-          <div
-            className={`rounded-xl border p-4 ${
+        <div
+          className={`mx-4 rounded-2xl p-4 sm:mx-6 ${
+            hasDue
+              ? "bg-gradient-to-br from-[#fff1ee] to-[#fde4df]"
+              : hasAdvance
+                ? "bg-gradient-to-br from-[#eef7fd] to-[#dceefa]"
+                : "bg-gradient-to-br from-[#eef6ee] to-[#dfeedd]"
+          }`}
+        >
+          <p
+            className={`text-xs font-semibold ${
+              hasDue ? "text-[#a3503f]" : hasAdvance ? "text-[#2f6f95]" : "text-[#3c6b4b]"
+            }`}
+          >
+            {hasDue
+              ? "Has to pay you · பாக்கி"
+              : hasAdvance
+                ? "Advance with us · முன்பணம்"
+                : isSettled
+                  ? "All paid"
+                  : "No sales yet"}
+          </p>
+          <p
+            className={`mt-1 text-[32px] font-bold leading-none tracking-[-0.04em] tabular-nums ${
+              hasDue ? "text-red-600" : hasAdvance ? "text-sky-700" : "text-emerald-700"
+            }`}
+          >
+            {formatMoney(
               hasDue
-                ? "border-[#f3d9d4] bg-[#fff7f4]"
-                : "border-[#e3ede3] bg-[#f6faf5]"
-            }`}
-          >
-            <span
-              className={`flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] ${
-                hasDue ? "text-[#b46656]" : "text-[#6f8a76]"
-              }`}
-            >
-              <IndianRupee size={13} />
-              Balance Due
-            </span>
-            <p
-              className={`mt-2 text-xl font-bold tracking-[-0.03em] sm:text-2xl ${
-                hasDue ? "text-red-600" : "text-emerald-700"
-              }`}
-            >
-              {formatOptionalMoney(customer.pending_balance)}
+                ? (customer.pending_balance as number)
+                : hasAdvance
+                  ? (customer.advance_balance as number)
+                  : 0,
+            )}
+          </p>
+          {hasAdvance && (
+            <p className="mt-1.5 text-xs text-[#4f86a6]">
+              Used automatically on the next sale
             </p>
-            <p
-              className={`mt-1 text-xs ${
-                hasDue ? "text-[#bd8074]" : "text-[#7d9483]"
-              }`}
-            >
-              {hasDue ? "இன்னும் செலுத்த வேண்டியது" : "All dues cleared"}
-              {(customer.opening_balance ?? 0) > 0 && (
-                <span className="block">
-                  Includes opening {formatMoney(customer.opening_balance ?? 0)}
-                </span>
-              )}
-            </p>
-          </div>
-          <div
-            className={`rounded-xl border p-4 ${
-              hasAdvance
-                ? "border-[#d8e8f2] bg-[#f4fafd]"
-                : "border-[#eef0eb] bg-[#fbfcfa]"
-            }`}
-          >
-            <span
-              className={`flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] ${
-                hasAdvance ? "text-[#3f7a99]" : "text-[#87928a]"
-              }`}
-            >
-              <Wallet size={13} />
-              Advance Credit
-            </span>
-            <p
-              className={`mt-2 text-xl font-bold tracking-[-0.03em] sm:text-2xl ${
-                hasAdvance ? "text-sky-700" : "text-[#7d8a81]"
-              }`}
-            >
-              {hasAdvance
-                ? formatMoney(customer.advance_balance as number)
-                : formatOptionalMoney(customer.advance_balance)}
-            </p>
-            <p
-              className={`mt-1 text-xs ${
-                hasAdvance ? "text-[#6f98ad]" : "text-[#939c95]"
-              }`}
-            >
-              {hasAdvance
-                ? "முன்பணம் · used on next purchase"
-                : "No advance balance"}
-            </p>
-          </div>
+          )}
+          {paidPercent !== null && hasDue && (
+            <div className="mt-3">
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/70">
+                <div
+                  className="h-full rounded-full bg-[#2f7a50]"
+                  style={{ width: `${paidPercent}%` }}
+                />
+              </div>
+              <p className="mt-1 text-xs text-[#8a6a64]">{paidPercent}% paid so far</p>
+            </div>
+          )}
         </div>
 
-        {paidPercent !== null && (
-          <div className="px-5 pb-4 sm:px-6">
-            <div className="flex items-center justify-between text-xs font-medium text-[#7c877f]">
-              <span>Payment progress</span>
-              <span>{paidPercent}% paid</span>
-            </div>
-            <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-[#edf1ea]">
-              <div
-                className={`h-full rounded-full ${
-                  hasDue ? "bg-[#5d8f6b]" : "bg-emerald-600"
-                }`}
-                style={{ width: `${paidPercent}%` }}
-              />
-            </div>
+        <dl className="grid grid-cols-3 divide-x divide-[#eef0eb] px-1 py-4 text-center sm:px-3">
+          <div className="px-2">
+            <dt className="text-xs text-[#8a948c]">Total bills</dt>
+            <dd className="mt-0.5 truncate text-[15px] font-bold text-[#2a392f] tabular-nums">
+              {formatOptionalMoney(customer.total_billed)}
+            </dd>
           </div>
-        )}
-
-        <div className="grid grid-cols-2 gap-3 border-t border-[#eef0eb] px-5 py-4 text-xs sm:grid-cols-4 sm:px-6">
-          <div>
-            <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-              Last purchase
-            </span>
-            <span className="mt-1 block font-semibold text-[#405046]">
-              {lastPurchase ? formatDate(lastPurchase.date) : "—"}
-            </span>
+          <div className="px-2">
+            <dt className="text-xs text-[#8a948c]">Total paid</dt>
+            <dd className="mt-0.5 truncate text-[15px] font-bold text-[#285d42] tabular-nums">
+              {formatOptionalMoney(customer.total_paid)}
+            </dd>
           </div>
-          <div>
-            <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-              Last payment
-            </span>
-            <span className="mt-1 block font-semibold text-[#405046]">
-              {lastPayment ? formatDate(lastPayment.date) : "—"}
-            </span>
+          <div className="px-2">
+            <dt className="text-xs text-[#8a948c]">
+              {opening > 0 ? "Old balance" : "Last paid"}
+            </dt>
+            <dd
+              className={`mt-0.5 truncate text-[15px] font-bold tabular-nums ${
+                opening > 0 ? "text-[#8b6139]" : "text-[#2a392f]"
+              }`}
+            >
+              {opening > 0
+                ? formatMoney(opening)
+                : customer.last_payment_date
+                  ? formatShortDate(customer.last_payment_date)
+                  : "—"}
+            </dd>
           </div>
-          <div>
-            <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-              Transactions
-            </span>
-            <span className="mt-1 block font-semibold text-[#405046]">
-              {entries.length}
-            </span>
-          </div>
-          <div>
-            <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-              Phone
-            </span>
-            <span className="mt-1 block font-semibold text-[#405046]">
-              {customer.phone || "—"}
-            </span>
-          </div>
-        </div>
+        </dl>
       </section>
 
-      <div className="mt-4 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-        <button type="button" className={primaryButton} onClick={onNewSale}>
-          <Plus size={16} />
-          New Sale
+      <div className="mt-3 grid grid-cols-4 gap-2">
+        <button
+          type="button"
+          className={`${actionClass} !border-[#285d42] !bg-[#285d42] !text-white`}
+          onClick={onNewSale}
+        >
+          <Plus size={20} />
+          New sale
         </button>
         <button
           type="button"
-          className={`${secondaryButton} !border-[#cfe0cc] !text-[#285d42]`}
+          className={actionClass}
           disabled={customer.pending_balance === null}
           onClick={onReceivePayment}
         >
-          <Banknote size={16} />
-          <span className="sm:hidden">Receive</span>
-          <span className="hidden sm:inline">Receive Payment / Advance</span>
+          <Banknote size={20} className="text-[#285d42]" />
+          Receive
         </button>
-        {customer.phone && (
-          <a className={secondaryButton} href={`tel:${customer.phone}`}>
-            <Phone size={16} />
+        {customer.phone ? (
+          <a className={actionClass} href={`tel:${customer.phone}`}>
+            <Phone size={20} className="text-[#285d42]" />
             Call
           </a>
+        ) : (
+          <button type="button" className={actionClass} disabled>
+            <Phone size={20} />
+            Call
+          </button>
         )}
         {whatsappHref ? (
           <a
-            className={`${secondaryButton} text-[#28734b]`}
+            className={actionClass}
             href={whatsappHref}
             target="_blank"
             rel="noopener noreferrer"
           >
-            <MessageCircle size={16} />
-            WhatsApp Reminder
+            <MessageCircle size={20} className="text-[#1f8a4c]" />
+            Remind
           </a>
         ) : (
           <button
             type="button"
-            className={secondaryButton}
+            className={actionClass}
             disabled
-            title="A valid phone number and balance are required to send a WhatsApp reminder."
+            title="Needs a phone number and some due amount"
           >
-            <MessageCircle size={16} />
-            WhatsApp Unavailable
+            <MessageCircle size={20} />
+            Remind
           </button>
         )}
       </div>
 
-      {notice && (
-        <div className="mt-4 flex items-center justify-between rounded-xl border border-[#dceade] bg-[#f0f7f0] px-4 py-3 text-sm text-[#356347]">
-          <span className="flex items-center gap-2">
-            <Check size={17} />
-            {notice}
-          </span>
-          <button type="button" aria-label="Dismiss notification" onClick={onDismissNotice}>
-            <X size={17} />
-          </button>
+      {error && (
+        <div className="mt-3">
+          <FormError message={error} />
         </div>
       )}
 
-      {error && <FormError message={error} />}
-
-      <section className="mt-5 overflow-hidden rounded-2xl border border-[#e9ebe6] bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef0eb] px-5 py-4">
-          <div>
-            <h3 className="text-sm font-semibold tracking-[-0.02em] text-[#29382e]">
-              Transaction History
-            </h3>
-            <p className="mt-0.5 text-xs text-[#8d968e]">
-              {salesCount} {salesCount === 1 ? "sale" : "sales"} ·{" "}
-              {paymentCount} {paymentCount === 1 ? "payment" : "payments"}
-            </p>
-          </div>
-          <span className="rounded-full bg-[#edf2eb] px-2.5 py-1 text-xs font-semibold text-[#52685a]">
-            {entries.length} {entries.length === 1 ? "entry" : "entries"}
+      <section className="mt-4 overflow-hidden rounded-[22px] border border-[#e9ebe6] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
+        <div className="flex items-center justify-between gap-2 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
+          <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
+            History
+          </h3>
+          <span className="text-xs text-[#8d968e]">
+            {salesCount} {salesCount === 1 ? "sale" : "sales"} ·{" "}
+            {paymentCount} {paymentCount === 1 ? "payment" : "payments"}
           </span>
         </div>
 
         {loading ? (
           <div className="flex items-center justify-center gap-2 px-5 py-12 text-sm text-[#7c867e]">
             <LoaderCircle size={17} className="animate-spin" />
-            Loading transaction history…
+            Loading history…
           </div>
         ) : history.length === 0 ? (
           <div className="px-5 py-12 text-center">
             <ShoppingBag className="mx-auto text-[#8ca18d]" size={24} />
             <p className="mt-2 text-sm font-semibold text-[#405046]">
-              No transactions recorded yet
+              Nothing here yet
             </p>
             <p className="mt-1 text-xs text-[#8a938c]">
-              Sales and payments for {customer.name} will appear here.
+              Sales and payments will show here.
             </p>
           </div>
         ) : (
@@ -3275,14 +3026,9 @@ function CustomerProfilePage({
                   <tr>
                     <th className="px-5 py-2.5">Date</th>
                     <th className="px-4 py-2.5">Type &amp; Description</th>
-                    <th className="px-4 py-2.5 text-right">Billed</th>
+                    <th className="px-4 py-2.5 text-right">Bill</th>
                     <th className="px-4 py-2.5 text-right">Paid</th>
-                    <th className="px-5 py-2.5 text-right">
-                      Balance
-                      <span className="ml-1 font-normal normal-case tracking-normal text-[#a7afa9]">
-                        (due − / advance +)
-                      </span>
-                    </th>
+                    <th className="px-5 py-2.5 text-right">Balance after</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eef0eb]">
@@ -3374,11 +3120,7 @@ function CustomerProfilePage({
                       className="px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#7b887e]"
                       colSpan={4}
                     >
-                      {closingBalance > 0
-                        ? "Closing balance · customer has to pay"
-                        : closingBalance < 0
-                          ? "Closing balance · customer advance"
-                          : "Closing balance · fully settled"}
+                      Balance now
                     </td>
                     <td
                       className={`px-5 py-2.5 text-right text-sm font-bold ${
@@ -3396,115 +3138,79 @@ function CustomerProfilePage({
               </table>
             </div>
 
-            <ul className="divide-y divide-[#eef0eb] md:hidden">
-              {history.map(({ entry, running }) => (
-                <li
-                  key={`${entry.kind}-${entry.id}`}
-                  className="px-4 py-3.5"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${
-                            entry.kind === "sale"
-                              ? "bg-amber-50 text-amber-700"
-                              : "bg-emerald-50 text-emerald-700"
+            <ul className="divide-y divide-[#f0f2ed] md:hidden">
+              {history.map(({ entry, running }) => {
+                const isSale = entry.kind === "sale";
+                const isOpening = entry.kind === "opening";
+                return (
+                  <li key={`${entry.kind}-${entry.id}`} className="flex gap-3 px-4 py-3.5">
+                    <span
+                      className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                        isSale
+                          ? "bg-amber-50 text-amber-700"
+                          : isOpening
+                            ? "bg-[#f8f1e7] text-[#8b6139]"
+                            : "bg-emerald-50 text-emerald-700"
+                      }`}
+                    >
+                      {isSale ? (
+                        <ShoppingBag size={16} />
+                      ) : isOpening ? (
+                        <BookOpen size={16} />
+                      ) : (
+                        <Banknote size={16} />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="truncate text-sm font-semibold text-[#2f3f33]">
+                          {isSale
+                            ? entry.sale_unit === "bulk"
+                              ? `${entry.sale_quantity} kg sugar`
+                              : `${entry.sale_quantity} × ${entry.sale_unit} packet`
+                            : isOpening
+                              ? "Old balance"
+                              : `Paid · ${entry.payment_method ? paymentMethodLabel(entry.payment_method) : "Cash"}`}
+                        </p>
+                        <p
+                          className={`shrink-0 text-sm font-bold tabular-nums ${
+                            isSale || isOpening ? "text-[#2f3f33]" : "text-[#285d42]"
                           }`}
                         >
-                          {entry.kind === "sale"
-                            ? "Sale"
-                            : entry.kind === "opening"
-                              ? "Opening"
-                              : "Payment"}
+                          {isSale || isOpening
+                            ? formatMoney(entry.debit)
+                            : `+${formatMoney(entry.credit)}`}
+                        </p>
+                      </div>
+                      <div className="mt-0.5 flex items-start justify-between gap-2 text-xs">
+                        <span className="min-w-0 text-[#88948a]">
+                          {formatShortDate(entry.date)}
+                          {isSale && entry.credit > 0 && (
+                            <span className="text-[#285d42]">
+                              {" "}· paid {formatMoney(entry.credit)}
+                            </span>
+                          )}
+                          {isSale && ledgerAdvanceNote(entry) && (
+                            <span className="block text-sky-700">{ledgerAdvanceNote(entry)}</span>
+                          )}
                         </span>
-                        <span className="text-xs font-medium text-[#87928a]">
-                          {formatDate(entry.date)}
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            running > 0
+                              ? "text-red-500"
+                              : running < 0
+                                ? "text-sky-600"
+                                : "text-[#98a19a]"
+                          }`}
+                        >
+                          {formatSignedBalance(running)}
                         </span>
                       </div>
-                      <p className="mt-1 truncate text-sm font-semibold text-[#2f3f33]">
-                        {entry.description}
-                      </p>
-                      {entry.kind === "sale" && (
-                        <p className="mt-0.5 text-xs text-[#88948a]">
-                          {entry.sale_unit === "bulk"
-                            ? `${entry.sale_quantity} kg @ ${formatMoney(entry.rate_per_unit)}`
-                            : `${entry.sale_quantity} × ${entry.sale_unit} @ ${formatMoney(entry.rate_per_unit)}`}
-                        </p>
-                      )}
-                      {entry.kind === "sale" && ledgerAdvanceNote(entry) && (
-                        <p className="mt-0.5 text-xs font-medium text-sky-700">
-                          {ledgerAdvanceNote(entry)}
-                        </p>
-                      )}
                     </div>
-                    <div className="shrink-0 text-right">
-                      {entry.debit > 0 && (
-                        <p className="text-sm font-semibold text-[#3c4a3f]">
-                          {formatMoney(entry.debit)}
-                        </p>
-                      )}
-                      {entry.credit > 0 && (
-                        <p className="text-sm font-semibold text-[#285d42]">
-                          −{formatMoney(entry.credit)}
-                        </p>
-                      )}
-                      <p
-                        className={`mt-0.5 text-[11px] font-semibold ${
-                          running > 0
-                            ? "text-red-600"
-                            : running < 0
-                              ? "text-sky-700"
-                              : "text-[#98a19a]"
-                        }`}
-                      >
-                        Bal. {formatSignedBalance(running)}
-                      </p>
-                    </div>
-                  </div>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
-
-            <div className="border-t border-[#e5e9e2] bg-[#f8faf7] px-4 py-3 md:hidden">
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                <div>
-                  <span className="block text-[11px] uppercase tracking-wider text-[#8d968e]">
-                    Total billed
-                  </span>
-                  <span className="mt-0.5 block font-semibold text-[#405046]">
-                    {formatOptionalMoney(customer.total_billed)}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="block text-[11px] uppercase tracking-wider text-[#8d968e]">
-                    Total paid
-                  </span>
-                  <span className="mt-0.5 block font-semibold text-[#285d42]">
-                    {formatOptionalMoney(customer.total_paid)}
-                  </span>
-                </div>
-              </div>
-              <div className="mt-2.5 flex items-center justify-between border-t border-[#e2e7e0] pt-2.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#7b887e]">
-                  Closing balance
-                  <span className="ml-1 font-normal normal-case tracking-normal text-[#a0a9a2]">
-                    (due − / advance +)
-                  </span>
-                </span>
-                <span
-                  className={`text-sm font-bold ${
-                    closingBalance > 0
-                      ? "text-red-600"
-                      : closingBalance < 0
-                        ? "text-sky-700"
-                        : "text-emerald-700"
-                  }`}
-                >
-                  {formatSignedBalance(closingBalance)}
-                </span>
-              </div>
-            </div>
           </>
         )}
       </section>
@@ -3520,6 +3226,32 @@ const primaryButton =
 
 const secondaryButton =
   "inline-flex h-11 sm:h-10 active:scale-[0.98] items-center justify-center gap-2 rounded-xl border border-[#e2e6df] bg-white px-3.5 text-sm font-semibold text-[#47574b] transition hover:bg-[#f9faf7] disabled:cursor-not-allowed disabled:opacity-65";
+
+function CustomerAvatar({
+  name,
+  tone = "clear",
+  size = "md",
+}: {
+  name: string;
+  tone?: "due" | "advance" | "clear";
+  size?: "md" | "lg";
+}) {
+  const tones = {
+    due: "bg-gradient-to-br from-[#fde8e4] to-[#f9d4cd] text-[#b4412f]",
+    advance: "bg-gradient-to-br from-[#e3f1fb] to-[#cfe6f6] text-[#1d6c9b]",
+    clear: "bg-gradient-to-br from-[#e8f2e7] to-[#d5e8d4] text-[#2f6646]",
+  };
+  return (
+    <span
+      aria-hidden="true"
+      className={`flex shrink-0 items-center justify-center rounded-full font-bold ${tones[tone]} ${
+        size === "lg" ? "h-14 w-14 text-xl" : "h-11 w-11 text-base"
+      }`}
+    >
+      {name.trim().charAt(0).toUpperCase() || "?"}
+    </span>
+  );
+}
 
 function BrandMark() {
   return (
@@ -3540,8 +3272,33 @@ function getWhatsAppUrl(customer: Customer) {
   return `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
 }
 
-const mobileActionClass =
-  "inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-[#e6eae4] bg-white px-2 text-xs font-semibold text-[#55645a] transition active:scale-[0.97] disabled:opacity-40";
+function IconAction({
+  label,
+  tone = "neutral",
+  onClick,
+  children,
+}: {
+  label: string;
+  tone?: "neutral" | "danger";
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className={`flex h-10 w-10 items-center justify-center rounded-full border transition active:scale-95 ${
+        tone === "danger"
+          ? "border-[#f3dcd6] bg-[#fff8f6] text-[#b25543]"
+          : "border-[#e6eae4] bg-white text-[#5b695f]"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
 
 const menuItemClass =
   "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium text-[#3f4f44] transition hover:bg-[#f4f8f2] focus:bg-[#f4f8f2] focus:outline-none disabled:cursor-not-allowed disabled:text-[#a5ada7] disabled:hover:bg-transparent";
@@ -3816,12 +3573,12 @@ function StockAlerts({
   });
 
   return (
-    <section className="flex flex-col rounded-2xl border border-[#e8ece5] bg-white p-5 shadow-[0_2px_8px_rgba(24,40,30,0.03)]">
-      <div className="flex items-start justify-between gap-3">
+    <section className="flex flex-col rounded-[22px] border border-[#e8ece5] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5">
+      <div className="flex items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
-              Stock alerts
+              Stock
             </h3>
             {data?.available && (
               <span
@@ -3832,14 +3589,12 @@ function StockAlerts({
                 }`}
               >
                 {alerts.length
-                  ? `${alerts.length} need attention`
-                  : "All clear"}
+                  ? `${alerts.length} running low`
+                  : "All good"}
               </span>
             )}
           </div>
-          <p className="mt-1 text-xs text-[#838c85]">
-            Packet sizes that are low or out of stock.
-          </p>
+
         </div>
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#edf4eb] text-[#52795a]">
           <Boxes size={18} />
@@ -3857,8 +3612,7 @@ function StockAlerts({
             Stock tracking is not set up
           </p>
           <p className="mt-1 text-xs leading-5 text-[#8a938c]">
-            Apply the stock migration and add your first stock entry to see
-            alerts here.
+            Add your first stock entry to see alerts here.
           </p>
         </div>
       ) : alerts.length === 0 ? (
@@ -3866,15 +3620,15 @@ function StockAlerts({
           <Check size={18} className="shrink-0 text-[#3f7a56]" />
           <div>
             <p className="text-sm font-semibold text-[#356347]">
-              Stock levels look healthy
+              Stock is fine
             </p>
             <p className="mt-0.5 text-xs text-[#6f8674]">
-              No packet size is running low right now.
+              Nothing is running low.
             </p>
           </div>
         </div>
       ) : (
-        <ul className="mt-4 flex-1 space-y-2">
+        <ul className="mt-3 flex-1 space-y-2">
           {alerts.map(({ unit, meta, summary }) => {
             const remaining = summary?.remaining ?? 0;
             const empty = remaining <= 0;
@@ -3892,8 +3646,8 @@ function StockAlerts({
                     {meta.label}
                   </span>
                   <span className="mt-0.5 block text-xs text-[#8b958d]">
-                    {formatStockQty(remaining, meta.isBulk)} {meta.unitLabel}{" "}
-                    left in hand
+                    Only {formatStockQty(remaining, meta.isBulk)} {meta.unitLabel}{" "}
+                    left
                   </span>
                 </div>
                 <span
@@ -3914,9 +3668,9 @@ function StockAlerts({
       <button
         type="button"
         onClick={onManage}
-        className="mt-4 inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#e2e7e0] bg-white px-3 py-2 text-xs font-semibold text-[#445248] transition hover:bg-[#f6f8f5]"
+        className="mt-3 inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#e2e7e0] bg-white px-3 text-xs font-semibold text-[#445248] transition active:scale-[0.98]"
       >
-        Manage stock
+        Open stock
         <ArrowUpRight size={13} />
       </button>
     </section>
@@ -3940,6 +3694,7 @@ function DashboardTransactions({
     customers.map((customer) => [customer.id, customer.name]),
   );
 
+  const currentDues = currentSaleDues(sales, customers);
   const rows: Array<{
     key: string;
     kind: "sale" | "payment";
@@ -3957,7 +3712,7 @@ function DashboardTransactions({
       date: sale.sale_date,
       createdAt: sale.created_at,
       amount: Number(sale.total_amount),
-      balance: Number(sale.balance),
+      balance: currentDues.get(sale.id) ?? 0,
       status: sale.status,
     })),
     ...payments.map((payment) => ({
@@ -3975,34 +3730,28 @@ function DashboardTransactions({
     .slice(0, 8);
 
   return (
-    <section className="flex flex-col overflow-hidden rounded-2xl border border-[#e8ece5] bg-white shadow-[0_2px_8px_rgba(24,40,30,0.03)]">
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#eef0eb] px-5 py-4">
+    <section className="flex flex-col overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
+      <div className="flex items-center justify-between gap-3 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
-              Recent transactions
+              Recent activity
             </h3>
-            <span className="rounded-full bg-[#edf4eb] px-2 py-0.5 text-[11px] font-semibold text-[#456c4e]">
-              Latest {rows.length}
-            </span>
           </div>
-          <p className="mt-1 text-xs text-[#838c85]">
-            Latest sales and payments across your ledger.
-          </p>
         </div>
         <button
           type="button"
           onClick={onViewAll}
-          className="inline-flex items-center gap-1 text-xs font-semibold text-[#285d42] transition hover:underline"
+          className="inline-flex h-9 items-center gap-1 rounded-full bg-[#f0f5ef] px-3 text-xs font-semibold text-[#285d42] transition active:scale-95"
         >
-          View all
+          See all
           <ArrowUpRight size={13} />
         </button>
       </div>
 
       {!complete && (
         <p className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-xs leading-5 text-amber-800">
-          Some transaction data is unavailable, so this list may be incomplete.
+          Some data could not load. This list may be incomplete.
         </p>
       )}
 
@@ -4013,7 +3762,7 @@ function DashboardTransactions({
             No transactions yet
           </p>
           <p className="mt-1 text-xs text-[#8a938c]">
-            Sales and payments you record will show up here.
+            New sales and payments show here.
           </p>
         </div>
       ) : (
@@ -4021,7 +3770,7 @@ function DashboardTransactions({
           {rows.map((row) => (
             <li
               key={row.key}
-              className="flex items-center justify-between gap-3 px-5 py-3"
+              className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5"
             >
               <div className="flex min-w-0 items-center gap-3">
                 <span
@@ -4042,7 +3791,7 @@ function DashboardTransactions({
                     {customerNames.get(row.customerId) ?? "Customer"}
                   </p>
                   <p className="mt-0.5 text-xs text-[#8e9891]">
-                    {formatDate(row.date)} ·{" "}
+                    {formatShortDate(row.date)} ·{" "}
                     {row.kind === "sale" ? "Sale" : "Payment"}
                     {row.status === "cancelled" ? " · Cancelled" : ""}
                   </p>
@@ -4084,52 +3833,7 @@ function DashboardTransactions({
         </ul>
       )}
 
-      <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-2.5 text-xs text-[#8d968e]">
-        Newest transactions first
-      </div>
     </section>
-  );
-}
-
-function SummaryCard({
-  label,
-  value,
-  detail,
-  icon,
-  accent,
-  className = "",
-}: {
-  label: string;
-  value: string;
-  detail: string;
-  icon: React.ReactNode;
-  accent: "red" | "emerald" | "amber" | "green";
-  className?: string;
-}) {
-  const accents = {
-    red: "bg-red-50 text-red-600 border-red-100",
-    emerald: "bg-emerald-50 text-emerald-700 border-emerald-100",
-    amber: "bg-amber-50 text-amber-700 border-amber-100",
-    green: "bg-[#edf4eb] text-[#3e6849] border-[#d8e5d6]",
-  };
-
-  return (
-    <article
-      className={`group relative min-w-0 overflow-hidden rounded-2xl border border-[#e8ece5] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] transition-all duration-200 hover:border-[#ccd4c9] hover:shadow-[0_4px_20px_rgba(25,45,32,0.05)] sm:p-5 ${className}`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <p className="text-xs font-semibold leading-4 text-[#738076] sm:uppercase sm:tracking-wider">{label}</p>
-        <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-transform duration-200 group-hover:scale-105 sm:h-9 sm:w-9 ${accents[accent]}`}>
-          {icon}
-        </span>
-      </div>
-      <p className="mt-2 truncate text-xl font-semibold tracking-[-0.03em] text-[#243329] tabular-nums sm:mt-3 sm:text-[27px] sm:tracking-[-0.04em]">
-        {value}
-      </p>
-      <div className="mt-2 hidden items-center gap-1.5 border-t border-[#f2f4ef] pt-2 text-xs text-[#869088] sm:flex">
-        <span>{detail}</span>
-      </div>
-    </article>
   );
 }
 
@@ -4158,27 +3862,57 @@ function paymentMethodLabel(method: PaymentMethod) {
   return "Cash";
 }
 
-function saleStatusBadge(sale: SaleRecord) {
+/**
+ * What is still unpaid on each sale *today*. A sale's stored `balance` is the
+ * amount left unpaid at the moment of the sale; later payments reduce the
+ * customer's total due but never touch that column. Payments clear the oldest
+ * bills first, so the customer's current due is assigned to their newest
+ * unpaid bills, each capped at what was unpaid on that bill.
+ */
+function currentSaleDues(
+  sales: SaleRecord[],
+  customers: Customer[],
+): Map<string, number> {
+  const dueByCustomer = new Map(
+    customers.map((customer) => [customer.id, customer.pending_balance]),
+  );
+  const newestFirst = sales
+    .filter((sale) => sale.status === "completed")
+    .sort(
+      (left, right) =>
+        right.sale_date.localeCompare(left.sale_date) ||
+        right.created_at.localeCompare(left.created_at),
+    );
+  const remaining = new Map<string, number>();
+  const result = new Map<string, number>();
+  for (const sale of newestFirst) {
+    const unpaidAtSale = Math.max(0, Number(sale.balance));
+    const customerDue = dueByCustomer.get(sale.customer_id);
+    if (customerDue == null) {
+      result.set(sale.id, unpaidAtSale);
+      continue;
+    }
+    const left = remaining.get(sale.customer_id) ?? customerDue;
+    const due = Math.round(Math.min(unpaidAtSale, Math.max(0, left)) * 100) / 100;
+    remaining.set(sale.customer_id, left - due);
+    result.set(sale.id, due);
+  }
+  return result;
+}
+
+function saleStatusBadge(sale: SaleRecord, currentDue = Number(sale.balance)) {
   if (sale.status === "cancelled") {
     return { label: "Cancelled", className: "bg-slate-100 text-slate-600" };
   }
-  const balance = Number(sale.balance);
-  const paid = Number(sale.amount_paid);
-  const overpaid = Number(sale.overpaid_amount);
-  const creditUsed = Number(sale.credit_applied ?? 0);
-  if (balance <= 0) {
-    if (overpaid > 0) {
-      return { label: "Paid + Adv", className: "bg-sky-50 text-sky-700" };
-    }
-    if (creditUsed > 0) {
-      return { label: "Advance", className: "bg-sky-50 text-sky-700" };
-    }
-    return { label: "Paid", className: "bg-emerald-50 text-emerald-800" };
+  const payable =
+    Number(sale.total_amount) - Number(sale.credit_applied ?? 0);
+  if (currentDue <= 0) {
+    return { label: "Paid", className: "bg-emerald-50 text-emerald-700" };
   }
-  if (paid > 0) {
-    return { label: "Partial", className: "bg-amber-50 text-amber-700" };
+  if (currentDue < payable) {
+    return { label: "Part paid", className: "bg-amber-50 text-amber-700" };
   }
-  return { label: "Unpaid", className: "bg-red-50 text-red-700" };
+  return { label: "Not paid", className: "bg-red-50 text-red-700" };
 }
 
 function SalesManagement({
@@ -4226,6 +3960,10 @@ function SalesManagement({
     return matchesSearch && matchesStatus && matchesPayment;
   });
 
+  const dues = useMemo(
+    () => currentSaleDues(sales, customers),
+    [sales, customers],
+  );
   const completed = filtered.filter((sale) => sale.status === "completed");
   const billed = completed.reduce(
     (sum, sale) => sum + Number(sale.total_amount),
@@ -4236,133 +3974,39 @@ function SalesManagement({
       sum + Number(sale.amount_paid) + Number(sale.overpaid_amount),
     0,
   );
-  const advancesUsed = completed.reduce(
-    (sum, sale) => sum + Number(sale.credit_applied ?? 0),
-    0,
-  );
-  const outstanding = completed.reduce(
-    (sum, sale) => sum + Math.max(0, Number(sale.balance)),
+  const stillDue = completed.reduce(
+    (sum, sale) => sum + (dues.get(sale.id) ?? 0),
     0,
   );
   const discounts = completed.reduce(
     (sum, sale) => sum + Number(sale.discount_amount),
     0,
   );
-  const cashCollected = completed
-    .filter((sale) => sale.payment_method === "cash")
-    .reduce(
-      (sum, sale) =>
-        sum + Number(sale.amount_paid) + Number(sale.overpaid_amount),
-      0,
-    );
-  const upiCollected = completed
-    .filter((sale) => sale.payment_method === "upi")
-    .reduce(
-      (sum, sale) =>
-        sum + Number(sale.amount_paid) + Number(sale.overpaid_amount),
-      0,
-    );
-  const cancelledCount = filtered.filter(
-    (sale) => sale.status === "cancelled",
-  ).length;
 
   const summaryItems = [
+    { label: "Total bills", value: formatMoney(billed), tone: "text-[#29382e]" },
+    { label: "Paid at sale", value: formatMoney(collected), tone: "text-[#285d42]" },
     {
-      label: "Sales shown",
-      value: filtered.length.toLocaleString("en-IN"),
-      tone: "text-[#29382e]",
+      label: "Still due",
+      value: formatMoney(stillDue),
+      tone: stillDue > 0 ? "text-red-600" : "text-emerald-700",
     },
-    {
-      label: "Billed",
-      value: formatMoney(billed),
-      tone: "text-[#29382e]",
-    },
-    {
-      label: "Collected at sale",
-      value: formatMoney(collected),
-      tone: "text-[#285d42]",
-    },
-    {
-      label: "Cash / UPI",
-      value: `${formatMoney(cashCollected)} / ${formatMoney(upiCollected)}`,
-      tone: "text-emerald-700",
-    },
-    {
-      label: "Advance used",
-      value: formatMoney(advancesUsed),
-      tone: "text-sky-700",
-    },
-    {
-      label: "Due at sale",
-      value: formatMoney(outstanding),
-      tone: outstanding > 0 ? "text-red-600" : "text-emerald-700",
-    },
-    {
-      label: "Discounts",
-      value: formatMoney(discounts),
-      tone: "text-[#9a6133]",
-    },
+    { label: "Discount given", value: formatMoney(discounts), tone: "text-[#9a6133]" },
   ];
 
   return (
     <section
-      aria-labelledby="sales-management-heading"
-      className="overflow-hidden rounded-2xl border border-[#e8ece5] bg-white shadow-[0_2px_8px_rgba(24,40,30,0.03)]"
+      aria-label="Sales"
+      className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]"
     >
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#eef0eb] px-5 py-5 sm:px-6">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2
-              id="sales-management-heading"
-              className="text-lg font-semibold tracking-[-0.025em] text-[#29382e]"
-            >
-              Sales history
-            </h2>
-            <span className="rounded-full bg-[#edf4eb] px-2 py-0.5 text-[11px] font-semibold text-[#456c4e]">
-              KG / Packet · Cash / UPI
-            </span>
-            {cancelledCount > 0 && (
-              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                {cancelledCount} cancelled
-              </span>
-            )}
-          </div>
-          <p className="mt-1 text-xs text-[#838c85]">
-            Each row shows what was sold, how much was paid, how much advance
-            was used, and what is still due. Newest sales first.
-          </p>
-          <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-[#7c877f]">
-            <span>
-              <strong className="font-semibold text-[#285d42]">Paid now</strong>{" "}
-              = cash/UPI received at sale
-            </span>
-            <span className="text-[#c2c9c1]">·</span>
-            <span>
-              <strong className="font-semibold text-sky-700">
-                Advance used
-              </strong>{" "}
-              = old credit adjusted
-            </span>
-            <span className="text-[#c2c9c1]">·</span>
-            <span>
-              <strong className="font-semibold text-red-600">Due</strong> =
-              still to pay
-            </span>
-          </div>
-        </div>
-        <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#edf4eb] text-[#52795a]">
-          <ShoppingBag size={19} />
-        </span>
-      </div>
-
-      <div className="grid grid-cols-2 gap-px border-b border-[#eef0eb] bg-[#eef0eb] sm:grid-cols-4 xl:grid-cols-7">
+      <div className="grid grid-cols-2 gap-px border-b border-[#eef0eb] bg-[#eef0eb] lg:grid-cols-4">
         {summaryItems.map((item) => (
-          <div key={item.label} className="bg-[#fbfcfa] px-5 py-3.5 sm:px-6">
-            <span className="block text-[11px] font-semibold uppercase tracking-[0.12em] text-[#8d968e]">
+          <div key={item.label} className="bg-white px-4 py-3.5 sm:px-6">
+            <span className="block text-xs font-medium text-[#8a948c]">
               {item.label}
             </span>
             <span
-              className={`mt-1 block text-sm font-bold tracking-[-0.02em] ${item.tone}`}
+              className={`mt-0.5 block truncate text-base font-bold tracking-[-0.02em] tabular-nums ${item.tone}`}
             >
               {item.value}
             </span>
@@ -4370,49 +4014,54 @@ function SalesManagement({
         ))}
       </div>
 
-      <div className="flex flex-col gap-2.5 border-b border-[#eef0eb] bg-white px-5 py-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:px-6">
+      <div className="space-y-2.5 border-b border-[#eef0eb] px-4 py-3 sm:flex sm:items-center sm:gap-3 sm:space-y-0 sm:px-6">
         <div className="relative min-w-0 flex-1 sm:max-w-xs">
           <Search
-            size={15}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#96a098]"
+            size={16}
+            className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#96a098]"
           />
           <input
-            className={`${inputClass} !mt-0 pl-9`}
+            type="search"
+            className={`${inputClass} !mt-0 pl-10`}
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search customer, phone, or note"
+            placeholder="Search customer or note"
             aria-label="Search sales"
           />
         </div>
-        <select
-          className={`${inputClass} !mt-0 sm:w-40`}
-          value={statusFilter}
-          onChange={(event) =>
-            setStatusFilter(
-              event.target.value as "all" | "completed" | "cancelled",
-            )
-          }
-          aria-label="Filter by status"
-        >
-          <option value="all">All statuses</option>
-          <option value="completed">Completed</option>
-          <option value="cancelled">Cancelled</option>
-        </select>
-        <select
-          className={`${inputClass} !mt-0 sm:w-36`}
-          value={paymentFilter}
-          onChange={(event) =>
-            setPaymentFilter(event.target.value as "all" | "cash" | "upi")
-          }
-          aria-label="Filter by payment method"
-        >
-          <option value="all">All payments</option>
-          <option value="cash">Cash</option>
-          <option value="upi">UPI</option>
-        </select>
-        <span className="text-xs text-[#8d968e] sm:ml-auto">
-          {filtered.length} of {sales.length} sale
-          {sales.length === 1 ? "" : "s"}
+        <div className="-mx-4 flex gap-2 overflow-x-auto px-4 [scrollbar-width:none] sm:mx-0 sm:px-0">
+          {(
+            [
+              ["all", "all", "All"],
+              ["completed", "all", "Active"],
+              ["all", "cash", "Cash"],
+              ["all", "upi", "UPI"],
+              ["cancelled", "all", "Cancelled"],
+            ] as const
+          ).map(([status, method, label]) => {
+            const active = statusFilter === status && paymentFilter === method;
+            return (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setStatusFilter(status);
+                  setPaymentFilter(method);
+                }}
+                className={`h-9 shrink-0 rounded-full border px-3.5 text-xs font-semibold transition active:scale-95 ${
+                  active
+                    ? "border-[#285d42] bg-[#285d42] text-white"
+                    : "border-[#e2e6df] bg-white text-[#5f6c63]"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <span className="hidden text-xs text-[#8d968e] sm:ml-auto sm:block">
+          {filtered.length} of {sales.length}
         </span>
       </div>
 
@@ -4432,20 +4081,18 @@ function SalesManagement({
       {loading && sales.length === 0 ? (
         <div className="flex items-center justify-center gap-2 px-5 py-14 text-sm text-[#7c867e]">
           <LoaderCircle size={16} className="animate-spin" />
-          Loading sales history…
+          Loading sales…
         </div>
       ) : filtered.length === 0 ? (
         <div className="px-5 py-14 text-center">
           <ShoppingBag className="mx-auto text-[#8ca18d]" size={24} />
           <p className="mt-2 text-sm font-semibold text-[#405046]">
-            {sales.length === 0
-              ? "No sales have been recorded yet"
-              : "No sales match these filters"}
+            {sales.length === 0 ? "No sales yet" : "No sales found"}
           </p>
           <p className="mt-1 text-xs text-[#8a938c]">
             {sales.length === 0
-              ? "Record a sale to see its discount, payment method, and balance here."
-              : "Try a different search, status, or payment method."}
+              ? "Tap + to record your first sale."
+              : "Try another name or filter."}
           </p>
         </div>
       ) : (
@@ -4457,9 +4104,9 @@ function SalesManagement({
                   <th className="px-5 py-3">Date</th>
                   <th className="px-4 py-3">Customer</th>
                   <th className="px-4 py-3">Sale details</th>
-                  <th className="px-4 py-3">Payment breakdown</th>
+                  <th className="px-4 py-3">Paid at sale</th>
                   <th className="px-4 py-3 text-right">Bill</th>
-                  <th className="px-4 py-3 text-right">Balance</th>
+                  <th className="px-4 py-3 text-right">Due now</th>
                   <th className="px-4 py-3 text-center">Status</th>
                   <th className="px-5 py-3 text-right">Actions</th>
                 </tr>
@@ -4467,7 +4114,8 @@ function SalesManagement({
               <tbody className="divide-y divide-[#eef0eb]">
                 {filtered.map((sale) => {
                   const customer = customerMap.get(sale.customer_id);
-                  const status = saleStatusBadge(sale);
+                  const currentDue = dues.get(sale.id) ?? 0;
+                  const status = saleStatusBadge(sale, currentDue);
                   const total = Number(sale.total_amount);
                   const paidNow = Number(sale.amount_paid);
                   const overpaid = Number(sale.overpaid_amount);
@@ -4578,13 +4226,22 @@ function SalesManagement({
                           <span className="text-sm font-semibold text-[#9aa39b]">
                             —
                           </span>
-                        ) : balance > 0 ? (
+                        ) : currentDue > 0 ? (
                           <>
                             <span className="block text-sm font-bold text-red-600">
-                              Due {formatMoney(balance)}
+                              Due {formatMoney(currentDue)}
                             </span>
                             <span className="mt-0.5 block text-[11px] text-[#b07c74]">
                               still to pay
+                            </span>
+                          </>
+                        ) : balance > 0 ? (
+                          <>
+                            <span className="block text-sm font-bold text-emerald-700">
+                              Paid
+                            </span>
+                            <span className="mt-0.5 block text-[11px] text-[#7d9483]">
+                              paid later
                             </span>
                           </>
                         ) : overpaid > 0 ? (
@@ -4665,189 +4322,67 @@ function SalesManagement({
             </table>
           </div>
 
-          <ul className="divide-y divide-[#eef0eb] lg:hidden">
+          <ul className="divide-y divide-[#f0f2ed] lg:hidden">
             {filtered.map((sale) => {
               const customer = customerMap.get(sale.customer_id);
-              const status = saleStatusBadge(sale);
-              const total = Number(sale.total_amount);
-              const paidNow = Number(sale.amount_paid);
-              const overpaid = Number(sale.overpaid_amount);
-              const creditUsed = Number(sale.credit_applied ?? 0);
-              const balance = Number(sale.balance);
+              const currentDue = dues.get(sale.id) ?? 0;
+              const status = saleStatusBadge(sale, currentDue);
               const isCancelled = sale.status === "cancelled";
+              const discount = Number(sale.discount_amount);
 
               return (
-                <li
-                  key={sale.id}
-                  className={`px-4 py-4 ${isCancelled ? "bg-[#fbfbfb]" : ""}`}
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-[#657368]">
-                          {formatDate(sale.sale_date)}
-                        </span>
-                        <span className="text-[11px] text-[#a0a79f]">
-                          {new Intl.DateTimeFormat("en-IN", {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          }).format(new Date(sale.created_at))}
-                        </span>
-                      </div>
-                      <p className="mt-1 truncate text-sm font-semibold text-[#29382e]">
+                <li key={sale.id} className={`px-4 py-3.5 ${isCancelled ? "opacity-70" : ""}`}>
+                  <button
+                    type="button"
+                    onClick={() => onReceipt(sale)}
+                    className="flex w-full items-start justify-between gap-3 text-left"
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate text-[15px] font-semibold text-[#25372c]">
                         {customer?.name ?? "Customer"}
-                      </p>
-                      <p className="text-xs text-[#8e9891]">
-                        {customer?.phone || "No phone"}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1">
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${status.className}`}
-                      >
-                        {status.label}
                       </span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                          sale.payment_method === "upi"
-                            ? "bg-sky-50 text-sky-700"
-                            : "bg-emerald-50 text-emerald-700"
-                        }`}
-                      >
+                      <span className="mt-0.5 block truncate text-xs text-[#86918a]">
+                        {saleItemsLabel(sale)} · {formatShortDate(sale.sale_date)} ·{" "}
                         {paymentMethodLabel(sale.payment_method)}
+                        {discount > 0 ? ` · ${formatMoney(discount)} off` : ""}
                       </span>
-                    </div>
-                  </div>
-
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs text-[#6e7b71]">
-                    <span className="rounded-md bg-[#f2f5ef] px-1.5 py-0.5 font-semibold text-[#5d6c61]">
-                      {saleItemsLabel(sale)}
                     </span>
-                    <span>
-                      @ {formatMoney(Number(sale.rate_per_unit))}
-                      {sale.sale_unit === "bulk" ? " / kg" : " each"}
+                    <span className="shrink-0 text-right">
+                      <span
+                        className={`block text-[15px] font-bold tabular-nums ${
+                          isCancelled ? "text-[#9aa39b] line-through" : "text-[#25372c]"
+                        }`}
+                      >
+                        {formatMoney(Number(sale.total_amount))}
+                      </span>
+                      {currentDue > 0 && !isCancelled && (
+                        <span className="block text-xs font-semibold text-red-600 tabular-nums">
+                          {formatMoney(currentDue)} due
+                        </span>
+                      )}
                     </span>
-                    {Number(sale.discount_amount) > 0 && (
-                      <span className="font-medium text-[#9a6133]">
-                        · Discount {formatMoney(Number(sale.discount_amount))}
-                      </span>
-                    )}
-                    {sale.notes && (
-                      <span className="w-full truncate italic text-[#a0a79f]">
-                        {sale.notes}
-                      </span>
-                    )}
-                    {sale.status === "cancelled" && sale.cancel_reason && (
-                      <span className="w-full truncate text-[#9a6a60]">
-                        Cancelled: {sale.cancel_reason}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-[#f8faf7] p-2.5 text-xs">
-                    <div>
-                      <span className="block text-[11px] text-[#818d83]">
-                        Bill
-                      </span>
-                      <span
-                        className={`mt-0.5 block font-semibold ${
-                          isCancelled
-                            ? "text-[#9aa39b] line-through"
-                            : "text-[#324036]"
-                        }`}
-                      >
-                        {formatMoney(total)}
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="block text-[11px] text-[#818d83]">
-                        Paid now
-                      </span>
-                      <span className="mt-0.5 block font-semibold text-[#285d42]">
-                        {formatMoney(paidNow)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="block text-[11px] text-[#818d83]">
-                        Advance used
-                      </span>
-                      <span
-                        className={`mt-0.5 block font-semibold ${
-                          creditUsed > 0 ? "text-sky-700" : "text-[#a7b0a9]"
-                        }`}
-                      >
-                        {creditUsed > 0 ? formatMoney(creditUsed) : "—"}
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="block text-[11px] text-[#818d83]">
-                        Extra → advance
-                      </span>
-                      <span
-                        className={`mt-0.5 block font-semibold ${
-                          overpaid > 0 ? "text-sky-700" : "text-[#a7b0a9]"
-                        }`}
-                      >
-                        {overpaid > 0 ? formatMoney(overpaid) : "—"}
-                      </span>
-                    </div>
-                    <div className="col-span-2 border-t border-[#e6ebe3] pt-2">
-                      <span className="block text-[11px] text-[#818d83]">
-                        Balance
-                      </span>
-                      <span
-                        className={`mt-0.5 block font-bold ${
-                          isCancelled
-                            ? "text-[#9aa39b]"
-                            : balance > 0
-                              ? "text-red-600"
-                              : overpaid > 0
-                                ? "text-sky-700"
-                                : "text-emerald-700"
-                        }`}
-                      >
-                        {isCancelled
-                          ? "—"
-                          : balance > 0
-                            ? `Due ${formatMoney(balance)}`
-                            : overpaid > 0
-                              ? `Advance ${formatMoney(overpaid)}`
-                              : creditUsed > 0
-                                ? "Settled by advance"
-                                : "Settled"}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onReceipt(sale)}
-                      className={mobileActionClass}
+                  </button>
+                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-xs font-semibold ${status.className}`}
                     >
-                      <Printer size={16} />
-                      Receipt
-                    </button>
-                    {sale.status === "completed" && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => onEdit(sale)}
-                          className={mobileActionClass}
-                        >
-                          <Edit size={16} />
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onCancel(sale)}
-                          className={`${mobileActionClass} border-[#f0d9d4] text-[#b25543]`}
-                        >
-                          <Ban size={16} />
-                          Cancel
-                        </button>
-                      </>
-                    )}
+                      {status.label}
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <IconAction label="Receipt" onClick={() => onReceipt(sale)}>
+                        <Printer size={17} />
+                      </IconAction>
+                      {!isCancelled && (
+                        <>
+                          <IconAction label="Edit sale" onClick={() => onEdit(sale)}>
+                            <Edit size={17} />
+                          </IconAction>
+                          <IconAction label="Cancel sale" tone="danger" onClick={() => onCancel(sale)}>
+                            <Ban size={17} />
+                          </IconAction>
+                        </>
+                      )}
+                    </span>
                   </div>
                 </li>
               );
@@ -4858,13 +4393,9 @@ function SalesManagement({
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
         <span>
-          {filtered.length} sale{filtered.length === 1 ? "" : "s"} · Newest
-          first · Cancelled sales do not affect balances or stock
+          {filtered.length} sale{filtered.length === 1 ? "" : "s"} · newest first
         </span>
-        <span className="flex items-center gap-1.5">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#6da57a]" />
-          Due = bill − paid now − advance used
-        </span>
+        <span>Cancelled sales are not counted</span>
       </div>
     </section>
   );
@@ -4932,17 +4463,21 @@ function ReceiptView({
             {sale.sale_unit === "bulk" ? " / kg" : " each"}
           </span>
         </div>
-        <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Gross</span>
-          <span>{formatMoney(gross)}</span>
-        </div>
-        <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Discount</span>
-          <span>- {formatMoney(discount)}</span>
-        </div>
+        {discount > 0 && (
+          <>
+            <div className="flex justify-between gap-4">
+              <span className="text-[#7d877f]">Amount</span>
+              <span>{formatMoney(gross)}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-[#7d877f]">Discount</span>
+              <span>- {formatMoney(discount)}</span>
+            </div>
+          </>
+        )}
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
         <div className="flex justify-between gap-4 text-sm font-bold text-[#29382e]">
-          <span>Total</span>
+          <span>Bill total</span>
           <span>{formatMoney(total)}</span>
         </div>
         <div className="flex justify-between gap-4">
@@ -4961,20 +4496,20 @@ function ReceiptView({
         )}
         {overpaid > 0 && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">Extra paid · advance</span>
+            <span className="text-[#7d877f]">Extra (kept as advance)</span>
             <span className="font-semibold text-[#285d42]">
               {formatMoney(overpaid)}
             </span>
           </div>
         )}
         <div className="flex justify-between gap-4 font-bold">
-          <span>Balance</span>
+          <span>Unpaid on this bill</span>
           <span className={balance > 0 ? "text-red-600" : "text-emerald-700"}>
             {formatMoney(balance)}
           </span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Payment</span>
+          <span className="text-[#7d877f]">Paid by</span>
           <span className="font-semibold">
             {paymentMethodLabel(sale.payment_method)}
           </span>
@@ -4995,10 +4530,10 @@ function ReceiptView({
           </p>
         )}
         <p className="mt-4 text-center text-[11px] text-[#8d968e]">
-          Thank you · Simple books. Strong roots.
+          Thank you!
         </p>
       </div>
-      <div className="flex justify-end gap-2">
+      <div className="grid grid-cols-2 gap-2 sm:flex sm:justify-end">
         <button type="button" className={secondaryButton} onClick={onClose}>
           Close
         </button>
@@ -5008,7 +4543,7 @@ function ReceiptView({
           onClick={() => printReceipt(sale, customer)}
         >
           <Printer size={15} />
-          Print receipt
+          Print
         </button>
       </div>
     </div>
@@ -5082,18 +4617,17 @@ function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
     <div class="divider"></div>
     <div class="row"><span class="muted">Items</span><span class="strong">${escapeHtml(saleItemsLabel(sale))}</span></div>
     <div class="row"><span class="muted">Rate</span><span>${escapeHtml(formatMoney(Number(sale.rate_per_unit)))}${sale.sale_unit === "bulk" ? " / kg" : " each"}</span></div>
-    <div class="row"><span class="muted">Gross</span><span>${escapeHtml(formatMoney(gross))}</span></div>
-    <div class="row"><span class="muted">Discount</span><span>- ${escapeHtml(formatMoney(discount))}</span></div>
+    ${discount > 0 ? `<div class="row"><span class="muted">Amount</span><span>${escapeHtml(formatMoney(gross))}</span></div><div class="row"><span class="muted">Discount</span><span>- ${escapeHtml(formatMoney(discount))}</span></div>` : ""}
     <div class="divider"></div>
-    <div class="row total"><span>Total</span><span>${escapeHtml(formatMoney(total))}</span></div>
+    <div class="row total"><span>Bill total</span><span>${escapeHtml(formatMoney(total))}</span></div>
     <div class="row"><span class="muted">Paid</span><span class="strong">${escapeHtml(formatMoney(paid))}</span></div>
     ${creditUsed > 0 ? `<div class="row"><span class="muted">Advance used</span><span class="strong">${escapeHtml(formatMoney(creditUsed))}</span></div>` : ""}
-    ${overpaid > 0 ? `<div class="row"><span class="muted">Extra paid · advance</span><span class="strong">${escapeHtml(formatMoney(overpaid))}</span></div>` : ""}
-    <div class="row strong"><span>Balance</span><span>${escapeHtml(formatMoney(balance))}</span></div>
-    <div class="row"><span class="muted">Payment</span><span class="strong">${escapeHtml(paymentMethodLabel(sale.payment_method))}</span></div>
+    ${overpaid > 0 ? `<div class="row"><span class="muted">Extra (kept as advance)</span><span class="strong">${escapeHtml(formatMoney(overpaid))}</span></div>` : ""}
+    <div class="row strong"><span>Unpaid on this bill</span><span>${escapeHtml(formatMoney(balance))}</span></div>
+    <div class="row"><span class="muted">Paid by</span><span class="strong">${escapeHtml(paymentMethodLabel(sale.payment_method))}</span></div>
     ${sale.status === "cancelled" ? `<div class="cancelled">CANCELLED</div>` : ""}
     ${sale.notes ? `<div class="divider"></div><div class="small muted">Note: ${escapeHtml(sale.notes)}</div>` : ""}
-    <div class="footer">Thank you · Simple books. Strong roots.</div>
+    <div class="footer">Thank you!</div>
   </div>
   <script>window.onload = function () { window.print(); };</script>
 </body>
@@ -5149,12 +4683,9 @@ function Modal({
         />
         <div className="mb-5 flex items-start justify-between gap-4 sm:mb-6">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#829087]">
-              Karumbu ledger
-            </p>
             <h2
               id="modal-title"
-              className="mt-1.5 text-xl font-semibold tracking-[-0.035em] text-[#26372c]"
+              className="mt-1 text-xl font-bold tracking-[-0.03em] text-[#1f2f25]"
             >
               {title}
             </h2>
@@ -5177,27 +4708,27 @@ function Modal({
 function modalTitle(modal: Exclude<ModalKind, null>) {
   switch (modal) {
     case "customer":
-      return "Add a customer";
+      return "New customer";
     case "edit-customer":
-      return "Edit customer profile";
+      return "Edit customer";
     case "customer-details":
-      return "Customer Details & Ledger";
+      return "Customer details";
     case "sale":
-      return "Record a daily sale";
+      return "New sale";
     case "edit-sale":
       return "Edit sale";
     case "cancel-sale":
       return "Cancel sale";
     case "receipt":
-      return "Sale receipt";
+      return "Bill";
     case "payment":
-      return "Record a payment";
+      return "Receive money";
     case "ledger":
-      return "Customer ledger";
+      return "Account history";
     case "reminder":
-      return "WhatsApp payment reminder";
+      return "WhatsApp reminder";
     case "opening-balance":
-      return "Opening / previous balance";
+      return "Old balance";
     case "stock":
       return "Add stock";
   }
@@ -5504,8 +5035,8 @@ function SaleForm({
   const [quantity, setQuantity] = useState(
     sale ? String(Number(sale.sale_quantity)) : "",
   );
-  const [price, setPrice] = useState(
-    sale ? String(Number(sale.rate_per_unit)) : "",
+  const [price, setPrice] = useState(() =>
+    sale ? String(Number(sale.rate_per_unit)) : rememberedRate("500g"),
   );
   const [paid, setPaid] = useState(
     sale
@@ -5553,16 +5084,37 @@ function SaleForm({
     );
   })();
   const advanceApplied = Math.min(advanceAvailable, total);
-  const payableTotal = Math.max(0, total - advanceApplied);
-  const balance = Math.max(0, payableTotal - Number(paid || 0));
-  const overpaid = Math.max(0, Number(paid || 0) - payableTotal);
+  const payableTotal = Math.max(0, Math.round((total - advanceApplied) * 100) / 100);
+  const paidValue = Math.max(0, Number(paid || 0));
+  const balance = Math.max(0, Math.round((payableTotal - paidValue) * 100) / 100);
+  const overpaid = Math.max(0, Math.round((paidValue - payableTotal) * 100) / 100);
+  const discountTooBig = discountValue > gross && gross > 0;
+  const [showMore, setShowMore] = useState(
+    Boolean(sale && (Number(sale.discount_amount) > 0 || sale.notes)),
+  );
+
+  const unitOptions = [
+    { value: "500g", label: "500 g", hint: "packet" },
+    { value: "1kg", label: "1 kg", hint: "packet" },
+    { value: "bulk", label: "Loose", hint: "per kg" },
+  ] as const;
+
+  const changeUnit = (unit: "500g" | "1kg" | "bulk") => {
+    setSaleUnit(unit);
+    if (!isEditing) setPrice(rememberedRate(unit));
+  };
+  const step = (delta: number) => {
+    const current = Number(quantity || 0);
+    const next = Math.max(saleUnit === "bulk" ? 0 : 1, current + delta);
+    setQuantity(String(Math.round(next * 1000) / 1000));
+  };
 
   return (
-    <form onSubmit={onSubmit} className="space-y-4">
+    <form onSubmit={onSubmit} className="space-y-5">
       <Field label="Customer" required asGroup>
         {isEditing ? (
           <input
-            className={`${inputClass} mt-1.5 bg-[#f5f7f3] text-[#6c796f]`}
+            className={`${inputClass} bg-[#f5f7f3] text-[#6c796f]`}
             value={selectedCustomer?.name ?? "Customer"}
             disabled
           />
@@ -5577,8 +5129,8 @@ function SaleForm({
         )}
       </Field>
       {isNewCustomer && (
-        <div className="grid grid-cols-2 gap-3 rounded-xl border border-dashed border-[#dfe6dc] bg-[#fbfcfa] p-3">
-          <Field label="New customer name" required>
+        <div className="grid grid-cols-2 gap-3 rounded-2xl border border-dashed border-[#d5e2d3] bg-[#f8fbf7] p-3">
+          <Field label="Name" required>
             <input
               className={inputClass}
               name="newCustomerName"
@@ -5587,7 +5139,7 @@ function SaleForm({
               placeholder="Customer name"
             />
           </Field>
-          <Field label="Phone number">
+          <Field label="Phone">
             <input
               className={inputClass}
               name="newCustomerPhone"
@@ -5597,242 +5149,252 @@ function SaleForm({
               minLength={10}
               maxLength={10}
               title="Enter a 10-digit phone number."
-              placeholder="9876543210"
+              placeholder="10 digits"
             />
           </Field>
         </div>
       )}
+
+      <div>
+        <p className="text-sm font-medium text-[#48574c]">What was sold?</p>
+        <div className="mt-1.5 grid grid-cols-3 gap-2">
+          {unitOptions.map((option) => {
+            const active = saleUnit === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => changeUnit(option.value)}
+                className={`flex h-14 flex-col items-center justify-center rounded-2xl border text-sm font-bold transition active:scale-95 ${
+                  active
+                    ? "border-[#285d42] bg-[#285d42] text-white shadow-[0_6px_16px_rgba(40,93,66,0.25)]"
+                    : "border-[#e2e6df] bg-white text-[#3f4f44]"
+                }`}
+              >
+                {option.label}
+                <span
+                  className={`text-[11px] font-medium ${active ? "text-white/75" : "text-[#8a948c]"}`}
+                >
+                  {option.hint}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <input type="hidden" name="saleUnit" value={saleUnit} />
+      </div>
+
       <div className="grid grid-cols-2 gap-3">
-        <Field label="Sale date" required>
-          <input
-            className={inputClass}
-            type="date"
-            name="saleDate"
-            defaultValue={sale?.sale_date ?? today()}
-            required
-          />
-        </Field>
-        <Field label="Sale type" required>
-          <div className="relative mt-1.5">
-            <select
-              className={`${inputClass} appearance-none pr-10`}
-              name="saleUnit"
-              value={saleUnit}
-              onChange={(event) => {
-                const value = event.target.value;
-                if (value === "500g" || value === "1kg" || value === "bulk") {
-                  setSaleUnit(value);
-                }
-              }}
+        <Field label={saleUnit === "bulk" ? "How many kg?" : "How many packets?"} required asGroup>
+          <div className="mt-1.5 flex h-12 items-stretch overflow-hidden rounded-xl border border-[#e4e8e1] bg-white focus-within:border-[#8eae94] focus-within:ring-2 focus-within:ring-[#e7f0e7]">
+            <button
+              type="button"
+              aria-label="Less"
+              onClick={() => step(saleUnit === "bulk" ? -0.5 : -1)}
+              className="w-10 shrink-0 text-xl font-semibold text-[#5f6c63] active:bg-[#f2f5f0]"
             >
-              <option value="500g">500 g packet</option>
-              <option value="1kg">1 kg packet</option>
-              <option value="bulk">Bulk KG (per kg)</option>
-            </select>
-            <ChevronDown
-              size={16}
-              className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-[#89938b]"
+              −
+            </button>
+            <input
+              className="w-full min-w-0 bg-transparent text-center text-base font-bold text-[#25372c] outline-none"
+              type="number"
+              inputMode={saleUnit === "bulk" ? "decimal" : "numeric"}
+              name="quantity"
+              min={saleUnit === "bulk" ? "0.001" : "1"}
+              step={saleUnit === "bulk" ? "0.001" : "1"}
+              required
+              value={quantity}
+              onChange={(event) => setQuantity(event.target.value)}
+              placeholder="0"
             />
+            <button
+              type="button"
+              aria-label="More"
+              onClick={() => step(saleUnit === "bulk" ? 0.5 : 1)}
+              className="w-10 shrink-0 text-xl font-semibold text-[#285d42] active:bg-[#f2f5f0]"
+            >
+              +
+            </button>
           </div>
         </Field>
-      </div>
-      <div className="grid grid-cols-2 gap-3">
-        <Field
-          label={saleUnit === "bulk" ? "Quantity (kg)" : "Quantity (packets)"}
-          required
-        >
+        <Field label={saleUnit === "bulk" ? "Rate per kg (₹)" : "Rate per packet (₹)"} required>
           <input
-            className={inputClass}
+            className={`${inputClass} !h-12 text-base font-bold`}
             type="number"
-            name="quantity"
-            min={saleUnit === "bulk" ? "0.001" : "1"}
-            step={saleUnit === "bulk" ? "0.001" : "1"}
-            required
-            value={quantity}
-            onChange={(event) => setQuantity(event.target.value)}
-            placeholder={saleUnit === "bulk" ? "0.000" : "0"}
-          />
-        </Field>
-        <Field
-          label={
-            saleUnit === "bulk" ? "Rate per kg (₹)" : "Rate per packet (₹)"
-          }
-          required
-        >
-          <input
-            className={inputClass}
-            type="number"
+            inputMode="decimal"
             name="ratePerUnit"
             min="0.01"
             step="0.01"
             required
             value={price}
-            onChange={(event) => setPrice(event.target.value)}
-            placeholder="0.00"
+            onChange={(event) => {
+              setPrice(event.target.value);
+              if (!isEditing) rememberRate(saleUnit, event.target.value);
+            }}
+            placeholder="0"
           />
         </Field>
       </div>
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="Discount (₹)">
+
+      <div className="rounded-2xl bg-[#f4f8f3] p-4">
+        <div className="flex items-baseline justify-between">
+          <span className="text-sm font-semibold text-[#4d5d52]">Bill amount</span>
+          <span className="text-2xl font-bold tracking-[-0.03em] text-[#1f2f25] tabular-nums">
+            {formatMoney(total)}
+          </span>
+        </div>
+        {discountValue > 0 && gross > 0 && (
+          <p className="mt-0.5 text-right text-xs text-[#9a6133]">
+            {formatMoney(gross)} − {formatMoney(Math.min(discountValue, gross))} discount
+          </p>
+        )}
+        {advanceApplied > 0 && (
+          <div className="mt-2 flex items-center justify-between border-t border-[#e2ebe0] pt-2 text-sm">
+            <span className="text-sky-700">Advance used</span>
+            <span className="font-semibold text-sky-700 tabular-nums">
+              − {formatMoney(advanceApplied)}
+            </span>
+          </div>
+        )}
+        {advanceApplied > 0 && (
+          <div className="mt-1 flex items-center justify-between text-sm">
+            <span className="font-semibold text-[#35483a]">To collect now</span>
+            <span className="font-bold text-[#1f2f25] tabular-nums">
+              {formatMoney(payableTotal)}
+            </span>
+          </div>
+        )}
+        {advanceAvailable > advanceApplied && total === 0 && (
+          <p className="mt-1 text-xs text-sky-700">
+            {formatMoney(advanceAvailable)} advance available
+          </p>
+        )}
+      </div>
+
+      <div>
+        <div className="flex items-end justify-between gap-2">
+          <label htmlFor="sale-paid" className="text-sm font-medium text-[#48574c]">
+            Money received now (₹)
+          </label>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => setPaid(payableTotal ? String(payableTotal) : "")}
+              className="h-8 rounded-full border border-[#cfe0cc] bg-[#f2f8f1] px-3 text-xs font-semibold text-[#285d42] active:scale-95"
+            >
+              Full
+            </button>
+            <button
+              type="button"
+              onClick={() => setPaid("")}
+              className="h-8 rounded-full border border-[#e2e6df] bg-white px-3 text-xs font-semibold text-[#6b766d] active:scale-95"
+            >
+              None
+            </button>
+          </div>
+        </div>
+        <div className="mt-1.5 grid grid-cols-[1fr_auto] gap-2">
           <input
-            className={inputClass}
+            id="sale-paid"
+            className={`${inputClass} !mt-0 !h-12 text-base font-bold`}
             type="number"
-            name="discount"
-            min="0"
-            max={gross.toFixed(2)}
-            step="0.01"
-            value={discount}
-            onChange={(event) => setDiscount(event.target.value)}
-            placeholder="0.00"
-          />
-        </Field>
-        <Field label="Paid now (₹)">
-          <input
-            className={inputClass}
-            type="number"
+            inputMode="decimal"
             name="amountPaid"
             min="0"
             step="0.01"
             value={paid}
             onChange={(event) => setPaid(event.target.value)}
-            placeholder="0.00"
+            placeholder="0"
           />
-        </Field>
-      </div>
-      <div className="flex flex-wrap items-center gap-2 text-xs text-[#7f8b82]">
-        <span>Quick payment:</span>
-        <button
-          type="button"
-          onClick={() => setPaid(payableTotal.toFixed(2))}
-          className="h-9 rounded-full border border-[#dfe6dc] bg-white px-3.5 text-xs font-semibold active:scale-95 text-[#456c4e] hover:bg-[#f3f7f1]"
-        >
-          Full amount
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            setPaid((Math.round(payableTotal * 50) / 100).toFixed(2))
-          }
-          className="h-9 rounded-full border border-[#dfe6dc] bg-white px-3.5 text-xs font-semibold active:scale-95 text-[#6b766d] hover:bg-[#f3f7f1]"
-        >
-          Half
-        </button>
-        <button
-          type="button"
-          onClick={() => setPaid("")}
-          className="h-9 rounded-full border border-[#dfe6dc] bg-white px-3.5 text-xs font-semibold active:scale-95 text-[#6b766d] hover:bg-[#f3f7f1]"
-        >
-          No payment
-        </button>
-      </div>
-      {advanceAvailable > 0 && (
-        <div className="rounded-lg border border-[#d8e8f2] bg-[#f4fafd] px-3 py-2 text-xs font-medium leading-4 text-sky-700">
-          {advanceApplied > 0
-            ? `${formatMoney(advanceApplied)} of this customer's advance will be used automatically. Collect only ${formatMoney(payableTotal)} in cash/UPI.`
-            : `This customer has ${formatMoney(advanceAvailable)} advance credit available for this sale.`}
-        </div>
-      )}
-
-      <div>
-        <p className="text-sm font-medium text-[#48574c]">Payment method</p>
-        <div className="mt-1.5 grid grid-cols-2 gap-2">
-          {(["cash", "upi"] as const).map((method) => {
-            const active = paymentMethod === method;
-            return (
+          <div className="flex h-12 rounded-xl border border-[#e2e6df] bg-white p-1">
+            {(["cash", "upi"] as const).map((method) => (
               <button
                 key={method}
                 type="button"
-                aria-pressed={active}
+                aria-pressed={paymentMethod === method}
                 onClick={() => setPaymentMethod(method)}
-                className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
-                  active
-                    ? "border-[#8eae94] bg-[#edf4eb] text-[#285d42] ring-2 ring-[#e7f0e7]"
-                    : "border-[#e2e6df] bg-white text-[#6c796f] hover:bg-[#f7f9f5]"
+                className={`rounded-lg px-3.5 text-sm font-semibold transition ${
+                  paymentMethod === method
+                    ? "bg-[#285d42] text-white"
+                    : "text-[#6c796f]"
                 }`}
               >
-                {method === "cash" ? (
-                  <Banknote size={16} />
-                ) : (
-                  <IndianRupee size={16} />
-                )}
                 {method === "cash" ? "Cash" : "UPI"}
               </button>
-            );
-          })}
+            ))}
+          </div>
         </div>
         <input type="hidden" name="paymentMethod" value={paymentMethod} />
-      </div>
-
-      <div className="rounded-xl border border-[#e8eee6] bg-[#f7faf6] p-4 text-sm">
-        <div className="flex items-center justify-between text-[#6c796f]">
-          <span>Gross bill</span>
-          <span className="font-semibold text-[#35483a]">
-            {formatMoney(gross)}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-between text-[#6c796f]">
-          <span>Discount</span>
-          <span className="font-semibold text-[#9a6133]">
-            − {formatMoney(Math.min(discountValue, gross))}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-between border-t border-[#e7ede5] pt-2 text-[#35483a]">
-          <span className="font-semibold">Net total</span>
-          <span className="text-base font-bold">{formatMoney(total)}</span>
-        </div>
-        {advanceApplied > 0 && (
-          <>
-            <div className="mt-2 flex items-center justify-between text-sky-700">
-              <span>Advance applied</span>
-              <span className="font-semibold">
-                − {formatMoney(advanceApplied)}
-              </span>
-            </div>
-            <div className="mt-2 flex items-center justify-between text-[#35483a]">
-              <span className="font-semibold">Amount payable</span>
-              <span className="font-bold">{formatMoney(payableTotal)}</span>
-            </div>
-          </>
-        )}
-        <div className="mt-2 flex items-center justify-between text-[#6c796f]">
-          <span>Paid now</span>
-          <span className="font-semibold text-[#285d42]">
-            {formatMoney(Number(paid || 0))}
-          </span>
-        </div>
-        {overpaid > 0 && (
-          <div className="mt-2 flex items-center justify-between text-[#285d42]">
-            <span>Extra paid · customer advance</span>
-            <span className="font-semibold">{formatMoney(overpaid)}</span>
-          </div>
-        )}
-        <div className="mt-2 flex items-center justify-between border-t border-[#e7ede5] pt-2">
-          <span className="text-[#6c796f]">
+        {total > 0 && (
+          <p
+            className={`mt-2 rounded-xl px-3 py-2 text-sm font-semibold ${
+              balance > 0
+                ? "bg-[#fff4f1] text-[#b4412f]"
+                : overpaid > 0
+                  ? "bg-sky-50 text-sky-700"
+                  : "bg-emerald-50 text-emerald-700"
+            }`}
+          >
             {balance > 0
-              ? Number(paid || 0) <= 0
-                ? "Full amount added to balance"
-                : "Remaining added to balance"
+              ? `${formatMoney(balance)} will be added to due`
               : overpaid > 0
-                ? "Extra kept as customer advance"
-                : advanceApplied >= total && total > 0
-                  ? "Fully covered by customer advance"
-                  : "Fully paid"}
-          </span>
-          <span className="font-semibold text-[#9a6133]">
-            {formatMoney(balance)}
-          </span>
+                ? `${formatMoney(overpaid)} extra will be kept as advance`
+                : "Fully paid ✓"}
+          </p>
+        )}
+      </div>
+
+      <div>
+        <button
+          type="button"
+          aria-expanded={showMore}
+          onClick={() => setShowMore((current) => !current)}
+          className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#516056]"
+        >
+          More options (date, discount, note)
+          <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
+        </button>
+        <div hidden={!showMore} className="mt-2 space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Sale date" required>
+              <input
+                className={inputClass}
+                type="date"
+                name="saleDate"
+                defaultValue={sale?.sale_date ?? today()}
+                required
+              />
+            </Field>
+            <Field label="Discount (₹)">
+              <input
+                className={inputClass}
+                type="number"
+                inputMode="decimal"
+                name="discount"
+                min="0"
+                step="0.01"
+                value={discount}
+                onChange={(event) => setDiscount(event.target.value)}
+                placeholder="0"
+              />
+            </Field>
+          </div>
+          <Field label="Note">
+            <input
+              className={inputClass}
+              name="notes"
+              maxLength={500}
+              defaultValue={sale?.notes ?? ""}
+              placeholder="Optional"
+            />
+          </Field>
         </div>
       </div>
 
-      <Field label="Notes">
-        <input
-          className={inputClass}
-          name="notes"
-          maxLength={500}
-          defaultValue={sale?.notes ?? ""}
-          placeholder="Optional sale note"
-        />
-      </Field>
+      {discountTooBig && (
+        <FormError message="Discount cannot be more than the bill amount." />
+      )}
       <FormError message={error} />
       <ModalActions
         onCancel={onCancel}
@@ -5841,6 +5403,26 @@ function SaleForm({
       />
     </form>
   );
+}
+
+const RATE_KEY = "karumbu-last-rate-";
+
+function rememberedRate(unit: "500g" | "1kg" | "bulk") {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(`${RATE_KEY}${unit}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberRate(unit: "500g" | "1kg" | "bulk", value: string) {
+  if (!value || Number(value) <= 0) return;
+  try {
+    window.localStorage.setItem(`${RATE_KEY}${unit}`, value);
+  } catch {
+    // Storage can be unavailable in private mode; remembering is optional.
+  }
 }
 
 
@@ -5878,7 +5460,6 @@ function PaymentsDueLedgerPage({
   onRefresh,
   onReceivePayment,
   onViewLedger,
-  onViewPurchases,
   onReminder,
   onOpeningBalance,
 }: {
@@ -5890,7 +5471,6 @@ function PaymentsDueLedgerPage({
   onRefresh: () => void;
   onReceivePayment: (customer: Customer) => void;
   onViewLedger: (customer: Customer) => void;
-  onViewPurchases: (customer: Customer) => void;
   onReminder: (customer: Customer) => void;
   onOpeningBalance: (customer?: Customer) => void;
 }) {
@@ -5905,6 +5485,7 @@ function PaymentsDueLedgerPage({
   );
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+  const [showFilters, setShowFilters] = useState(false);
 
   useEffect(() => {
     setPage(1);
@@ -5963,15 +5544,6 @@ function PaymentsDueLedgerPage({
     (currentPage - 1) * pageSize,
     currentPage * pageSize,
   );
-  const dueTotal = filtered.reduce(
-    (sum, customer) => sum + (customer.pending_balance ?? 0),
-    0,
-  );
-  const advanceTotal = filtered.reduce(
-    (sum, customer) => sum + (customer.advance_balance ?? 0),
-    0,
-  );
-
   const exportDues = () =>
     downloadCsv(
       `customer-dues-${today()}.csv`,
@@ -5999,168 +5571,179 @@ function PaymentsDueLedgerPage({
       ]),
     );
 
+  const filterCount = (fromDate ? 1 : 0) + (toDate ? 1 : 0) + (sort !== "outstanding" ? 1 : 0);
+
   return (
-    <section className="mt-8 space-y-5">
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5 [&>*:first-child]:col-span-2 xl:[&>*:first-child]:col-span-1">
-        <SummaryCard
-          label="Total Outstanding Due"
-          value={formatMetric(summary?.outstanding, loading, stale)}
-          detail="All customers, including opening balances"
-          icon={<IndianRupee size={19} />}
-          accent="red"
-        />
-        <SummaryCard
-          label="Collected Today"
+    <section className="mt-4 space-y-4 sm:mt-6 sm:space-y-5">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+        <div className="col-span-2 rounded-[22px] border border-[#f1dcd7] bg-gradient-to-br from-white to-[#fff6f4] p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5 xl:col-span-1">
+          <p className="text-xs font-semibold text-[#8a6a64]">Total due to collect</p>
+          <p className="mt-1 text-3xl font-bold tracking-[-0.04em] text-red-600 tabular-nums">
+            {formatMetric(summary?.outstanding, loading, stale)}
+          </p>
+          <p className="mt-1 text-xs text-[#9a8a86]">
+            {summary?.dueCustomerCount != null && !stale && !loading
+              ? `${summary.dueCustomerCount} customer${summary.dueCustomerCount === 1 ? "" : "s"} owe money (old balance included)`
+              : " "}
+          </p>
+        </div>
+        <MiniStat
+          label="Received today"
           value={formatMetric(summary?.collectedToday, loading, stale)}
-          detail="Cash/UPI/bank payments received today"
-          icon={<Banknote size={19} />}
-          accent="emerald"
+          tone="text-[#285d42]"
         />
-        <SummaryCard
-          label="Collected This Month"
+        <MiniStat
+          label="Received this month"
           value={formatMetric(summary?.collectedThisMonth, loading, stale)}
-          detail="Sale-time plus standalone collections"
-          icon={<Calendar size={19} />}
-          accent="green"
+          tone="text-[#285d42]"
         />
-        <SummaryCard
-          label="Available Customer Advance"
+        <MiniStat
+          className="col-span-2 sm:col-span-1"
+          label="Advance with us"
           value={formatMetric(summary?.totalAdvance, loading, stale)}
-          detail="Credit available for future purchases"
-          icon={<Wallet size={19} />}
-          accent="green"
-        />
-        <SummaryCard
-          label="Customers With Dues"
-          value={
-            loading
-              ? "Refreshing…"
-              : stale || summary?.dueCustomerCount == null
-                ? "Unavailable"
-                : summary.dueCustomerCount.toLocaleString("en-IN")
-          }
-          detail={`${filtered.length} customer${filtered.length === 1 ? "" : "s"} in this view`}
-          icon={<Users size={19} />}
-          accent="amber"
+          tone="text-sky-700"
         />
       </div>
 
-      <div className="overflow-hidden rounded-2xl border border-[#e8ece5] bg-white shadow-[0_2px_8px_rgba(24,40,30,0.03)]">
-        <div className="flex flex-col gap-4 border-b border-[#eef0eb] px-5 py-4 xl:flex-row xl:items-start xl:justify-between">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-lg font-semibold tracking-[-0.025em] text-[#29382e]">
-                Customer-wise outstanding dues
-              </h3>
-              <span className="rounded-full bg-[#edf4eb] px-2 py-0.5 text-[11px] font-semibold text-[#456c4e]">
-                Live ledger balances
-              </span>
-            </div>
-            <p className="mt-1 max-w-2xl text-xs leading-5 text-[#838c85]">
-              Opening balances are previous dues, not sales. Payments settle
-              dues first; any excess becomes available advance. Advance
-              adjustments are shown separately and never counted as new cash.
-            </p>
-            <p className="mt-1 text-xs text-[#8d968e]">
-              Filtered totals: {formatMoney(dueTotal)} due ·{" "}
-              {formatMoney(advanceTotal)} advance
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
+      <div className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
+        <div className="flex items-center justify-between gap-3 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
+          <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
+            Customer dues
+          </h3>
+          <div className="flex items-center gap-2">
+            <span className="hidden sm:block">
+              <button
+                type="button"
+                className={secondaryButton}
+                onClick={exportDues}
+                disabled={filtered.length === 0}
+              >
+                <Download size={15} />
+                Export
+              </button>
+            </span>
             <button
               type="button"
-              className={secondaryButton}
-              onClick={onRefresh}
-              disabled={loading}
-            >
-              <RefreshCw size={15} className={loading ? "animate-spin" : ""} />
-              Refresh
-            </button>
-            <button
-              type="button"
-              className={secondaryButton}
-              onClick={exportDues}
-              disabled={filtered.length === 0}
-            >
-              <Download size={15} />
-              Export CSV
-            </button>
-            <button
-              type="button"
-              className={primaryButton}
+              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#f0f5ef] px-3.5 text-xs font-semibold text-[#285d42] transition active:scale-95"
               onClick={() => onOpeningBalance()}
             >
-              <Plus size={15} />
-              Opening balance
+              <Plus size={14} />
+              Old balance
             </button>
           </div>
         </div>
 
-        <div className="grid gap-3 border-b border-[#eef0eb] bg-[#fbfcfa] px-5 py-4 sm:grid-cols-2 xl:grid-cols-5">
-          <div className="relative xl:col-span-2">
-            <Search
-              size={16}
-              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#959d96]"
-            />
-            <input
-              className="h-10 w-full rounded-xl border border-[#e4e8e1] bg-white pl-10 pr-3 text-sm outline-none placeholder:text-[#a0a79f] focus:border-[#9ab59e] focus:ring-2 focus:ring-[#e7f0e7]"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search customer name or phone…"
-            />
-          </div>
-          <select
-            className="h-10 rounded-xl border border-[#e4e8e1] bg-white px-3 text-xs font-medium text-[#526157] outline-none focus:border-[#9ab59e]"
-            value={status}
-            onChange={(event) =>
-              setStatus(
-                event.target.value as "all" | "due" | "settled" | "advance",
-              )
-            }
-          >
-            <option value="all">All balances</option>
-            <option value="due">Outstanding dues</option>
-            <option value="settled">Fully paid</option>
-            <option value="advance">Advance balance</option>
-          </select>
-          <select
-            className="h-10 rounded-xl border border-[#e4e8e1] bg-white px-3 text-xs font-medium text-[#526157] outline-none focus:border-[#9ab59e]"
-            value={sort}
-            onChange={(event) =>
-              setSort(
-                event.target.value as "outstanding" | "name" | "recent",
-              )
-            }
-          >
-            <option value="outstanding">Highest outstanding</option>
-            <option value="recent">Last payment (newest)</option>
-            <option value="name">Customer name</option>
-          </select>
-          <div>
-            <span className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-[#8d968e]">
-              Last payment date
-            </span>
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="date"
-                aria-label="Last payment from date"
-                className="h-10 min-w-0 rounded-xl border border-[#e4e8e1] bg-white px-2 text-xs text-[#526157] outline-none focus:border-[#9ab59e]"
-                value={fromDate}
-                onChange={(event) => setFromDate(event.target.value)}
+        <div className="space-y-2.5 border-b border-[#eef0eb] px-4 py-3 sm:px-5">
+          <div className="flex gap-2">
+            <div className="relative flex-1">
+              <Search
+                size={16}
+                className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#959d96]"
               />
               <input
-                type="date"
-                aria-label="Last payment to date"
-                className="h-10 min-w-0 rounded-xl border border-[#e4e8e1] bg-white px-2 text-xs text-[#526157] outline-none focus:border-[#9ab59e]"
-                value={toDate}
-                onChange={(event) => setToDate(event.target.value)}
+                type="search"
+                className={`${inputClass} !mt-0 pl-10`}
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search name or phone"
               />
             </div>
+            <button
+              type="button"
+              aria-expanded={showFilters}
+              onClick={() => setShowFilters((current) => !current)}
+              className={`relative flex h-11 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition active:scale-95 ${
+                showFilters || filterCount
+                  ? "border-[#285d42] bg-[#f0f5ef] text-[#285d42]"
+                  : "border-[#e4e8e1] bg-white text-[#5f6c63]"
+              }`}
+            >
+              <SlidersHorizontal size={15} />
+              <span className="hidden sm:inline">Filters</span>
+              {filterCount > 0 && (
+                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#285d42] px-1 text-[11px] text-white">
+                  {filterCount}
+                </span>
+              )}
+            </button>
           </div>
+          <div className="-mx-4 flex gap-2 overflow-x-auto px-4 [scrollbar-width:none] sm:mx-0 sm:px-0">
+            {(
+              [
+                ["due", "Has due"],
+                ["advance", "Advance"],
+                ["settled", "Fully paid"],
+                ["all", "All"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={status === value}
+                onClick={() => setStatus(value)}
+                className={`h-9 shrink-0 rounded-full border px-3.5 text-xs font-semibold transition active:scale-95 ${
+                  status === value
+                    ? "border-[#285d42] bg-[#285d42] text-white"
+                    : "border-[#e2e6df] bg-white text-[#5f6c63]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {showFilters && (
+            <div className="grid gap-2.5 rounded-2xl bg-[#f7f9f5] p-3 sm:grid-cols-3">
+              <label className="block text-xs font-semibold text-[#6d7a71]">
+                Sort by
+                <select
+                  className={`${inputClass} !mt-1`}
+                  value={sort}
+                  onChange={(event) =>
+                    setSort(event.target.value as "outstanding" | "name" | "recent")
+                  }
+                >
+                  <option value="outstanding">Highest due first</option>
+                  <option value="recent">Recently paid</option>
+                  <option value="name">Name (A–Z)</option>
+                </select>
+              </label>
+              <label className="block text-xs font-semibold text-[#6d7a71]">
+                Last paid from
+                <input
+                  type="date"
+                  className={`${inputClass} !mt-1`}
+                  value={fromDate}
+                  onChange={(event) => setFromDate(event.target.value)}
+                />
+              </label>
+              <label className="block text-xs font-semibold text-[#6d7a71]">
+                Last paid to
+                <input
+                  type="date"
+                  className={`${inputClass} !mt-1`}
+                  value={toDate}
+                  onChange={(event) => setToDate(event.target.value)}
+                />
+              </label>
+              {filterCount > 0 && (
+                <button
+                  type="button"
+                  className="justify-self-start text-xs font-semibold text-[#285d42] underline underline-offset-4"
+                  onClick={() => {
+                    setFromDate("");
+                    setToDate("");
+                    setSort("outstanding");
+                  }}
+                >
+                  Reset filters
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {error && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f0d9d4] bg-[#fff6f3] px-5 py-3 text-xs text-[#a64836]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f0d9d4] bg-[#fff6f3] px-4 py-3 text-xs text-[#a64836] sm:px-5">
             <span>{error}</span>
             <button
               type="button"
@@ -6171,41 +5754,35 @@ function PaymentsDueLedgerPage({
             </button>
           </div>
         )}
-        {summary?.warning && summary.warning !== error && (
-          <div className="border-b border-[#f0d9d4] bg-[#fff6f3] px-5 py-3 text-xs text-[#a64836]">
-            {summary.warning}
-          </div>
-        )}
 
         {loading && !summary ? (
           <div className="flex items-center justify-center gap-2 py-16 text-sm text-[#7c867e]">
             <LoaderCircle size={17} className="animate-spin" />
-            Loading customer dues…
+            Loading dues…
           </div>
         ) : filtered.length === 0 ? (
-          <div className="px-5 py-16 text-center">
+          <div className="px-5 py-14 text-center">
             <HandCoins className="mx-auto text-[#8ca18d]" size={26} />
             <p className="mt-3 text-sm font-semibold text-[#405046]">
-              No customers match this view
+              {status === "due" && !search ? "No one owes you money 🎉" : "No customers found"}
             </p>
             <p className="mt-1 text-xs text-[#8a938c]">
-              Change the search, balance type, or payment date range.
+              {status === "due" && !search ? "All dues are collected." : "Try another name or filter."}
             </p>
           </div>
         ) : (
           <>
             <div className="hidden overflow-x-auto xl:block">
-              <table className="w-full min-w-[1180px] text-left text-xs">
-                <thead className="border-b border-[#eef0eb] bg-white text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
+              <table className="w-full min-w-[1080px] text-left text-xs">
+                <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
                   <tr>
                     <th className="px-5 py-3">Customer</th>
-                    <th className="px-3 py-3 text-right">Opening balance</th>
-                    <th className="px-3 py-3 text-right">Total purchases</th>
-                    <th className="px-3 py-3 text-right">Payments received</th>
-                    <th className="px-3 py-3 text-right">Advance used</th>
-                    <th className="px-3 py-3 text-right">Outstanding due</th>
-                    <th className="px-3 py-3 text-right">Available advance</th>
-                    <th className="px-3 py-3">Last payment</th>
+                    <th className="px-3 py-3 text-right">Old balance</th>
+                    <th className="px-3 py-3 text-right">Total bills</th>
+                    <th className="px-3 py-3 text-right">Paid</th>
+                    <th className="px-3 py-3 text-right">Due</th>
+                    <th className="px-3 py-3 text-right">Advance</th>
+                    <th className="px-3 py-3">Last paid</th>
                     <th className="px-5 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
@@ -6225,14 +5802,14 @@ function PaymentsDueLedgerPage({
                               {customer.name}
                             </span>
                             <span className="mt-0.5 block text-xs text-[#8e9891]">
-                              {customer.phone || "No phone saved"}
+                              {customer.phone || "No phone"}
                             </span>
                           </button>
                         </td>
                         <td className="px-3 py-3.5 text-right">
                           <button
                             type="button"
-                            title="Set or correct opening balance"
+                            title="Set or correct old balance"
                             onClick={() => onOpeningBalance(customer)}
                             className="rounded-md px-1.5 py-0.5 font-medium text-[#8b6139] hover:bg-[#f8f1e7]"
                           >
@@ -6244,9 +5821,6 @@ function PaymentsDueLedgerPage({
                         </td>
                         <td className="px-3 py-3.5 text-right font-medium text-[#285d42]">
                           {formatMoney(customer.total_paid ?? 0)}
-                        </td>
-                        <td className="px-3 py-3.5 text-right font-medium text-sky-700">
-                          {formatMoney(customer.advance_adjustments ?? 0)}
                         </td>
                         <td
                           className={`px-3 py-3.5 text-right text-sm font-bold ${
@@ -6268,48 +5842,23 @@ function PaymentsDueLedgerPage({
                             : "—"}
                         </td>
                         <td className="px-5 py-3.5">
-                          <div className="flex items-center justify-end gap-1">
+                          <div className="flex items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              title="View customer ledger"
-                              aria-label={`View ${customer.name} ledger`}
-                              className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#627067] hover:bg-[#f3f6f1]"
-                              onClick={() => onViewLedger(customer)}
-                            >
-                              <Eye size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              title="Receive payment"
-                              aria-label={`Receive payment from ${customer.name}`}
-                              className="rounded-lg border border-[#d8e5d6] bg-[#f4f9f2] p-1.5 text-[#356347] hover:bg-[#eaf4e7]"
+                              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#285d42] px-3.5 text-xs font-semibold text-white transition hover:bg-[#214d37]"
                               onClick={() => onReceivePayment(customer)}
                             >
                               <Banknote size={14} />
+                              Receive
                             </button>
-                            <button
-                              type="button"
-                              title="View purchase history"
-                              aria-label={`View ${customer.name} purchases`}
-                              className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#627067] hover:bg-[#f3f6f1]"
-                              onClick={() => onViewPurchases(customer)}
-                            >
-                              <ShoppingBag size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              title={
-                                due > 0
-                                  ? "Send WhatsApp payment reminder"
-                                  : "No outstanding due to remind"
-                              }
-                              aria-label={`WhatsApp reminder for ${customer.name}`}
-                              disabled={due <= 0}
-                              className="rounded-lg border border-[#d8e5d6] bg-white p-1.5 text-[#28734b] hover:bg-[#eef7ec] disabled:cursor-not-allowed disabled:opacity-40"
-                              onClick={() => onReminder(customer)}
-                            >
-                              <MessageCircle size={14} />
-                            </button>
+                            <IconAction label="History" onClick={() => onViewLedger(customer)}>
+                              <BookOpen size={16} />
+                            </IconAction>
+                            {due > 0 && (
+                              <IconAction label="WhatsApp reminder" onClick={() => onReminder(customer)}>
+                                <MessageCircle size={16} />
+                              </IconAction>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -6319,103 +5868,98 @@ function PaymentsDueLedgerPage({
               </table>
             </div>
 
-            <ul className="divide-y divide-[#eef0eb] xl:hidden">
+            <ul className="divide-y divide-[#f0f2ed] xl:hidden">
               {paginated.map((customer) => {
                 const due = customer.pending_balance ?? 0;
                 const advance = customer.advance_balance ?? 0;
+                const opening = customer.opening_balance ?? 0;
                 return (
                   <li key={customer.id} className="px-4 py-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-[#29382e]">
+                    <button
+                      type="button"
+                      onClick={() => onViewLedger(customer)}
+                      className="flex w-full items-center gap-3 text-left"
+                    >
+                      <CustomerAvatar
+                        name={customer.name}
+                        tone={due > 0 ? "due" : advance > 0 ? "advance" : "clear"}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[15px] font-semibold text-[#25372c]">
                           {customer.name}
-                        </p>
-                        <p className="mt-0.5 text-xs text-[#8e9891]">
-                          {customer.phone || "No phone saved"}
-                        </p>
-                      </div>
-                      <div className="shrink-0 text-right">
-                        <p
-                          className={`text-sm font-bold ${
-                            due > 0 ? "text-red-600" : "text-emerald-700"
+                        </span>
+                        <span className="mt-0.5 block truncate text-xs text-[#86918a]">
+                          {customer.last_payment_date
+                            ? `Last paid ${formatShortDate(customer.last_payment_date)}`
+                            : "No payment yet"}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-right">
+                        <span
+                          className={`block text-lg font-bold tracking-[-0.02em] tabular-nums ${
+                            due > 0 ? "text-red-600" : advance > 0 ? "text-sky-700" : "text-emerald-700"
                           }`}
                         >
-                          Due {formatMoney(due)}
-                        </p>
-                        {advance > 0 && (
-                          <p className="mt-0.5 text-xs font-semibold text-sky-700">
-                            + {formatMoney(advance)} advance
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                    <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-[#f8faf7] p-2.5 text-xs">
-                      <div>
-                        <span className="block text-[11px] text-[#818d83]">
-                          Opening
+                          {formatMoney(due > 0 ? due : advance)}
                         </span>
-                        <span className="font-semibold text-[#8b6139]">
-                          {formatMoney(customer.opening_balance ?? 0)}
+                        <span
+                          className={`block text-[11px] font-semibold uppercase tracking-wide ${
+                            due > 0 ? "text-red-400" : advance > 0 ? "text-sky-500" : "text-emerald-600"
+                          }`}
+                        >
+                          {due > 0 ? "Due" : advance > 0 ? "Advance" : "Paid"}
                         </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="block text-[11px] text-[#818d83]">
-                          Purchases
-                        </span>
-                        <span className="font-semibold text-[#405046]">
+                      </span>
+                    </button>
+                    <div className="mt-3 flex items-center gap-x-4 gap-y-1 rounded-xl bg-[#f7f9f5] px-3 py-2 text-xs text-[#6f7b72]">
+                      <span>
+                        Bills{" "}
+                        <strong className="font-semibold text-[#334238]">
                           {formatMoney(customer.total_billed ?? 0)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[11px] text-[#818d83]">
-                          Payments received
-                        </span>
-                        <span className="font-semibold text-[#285d42]">
+                        </strong>
+                      </span>
+                      <span>
+                        Paid{" "}
+                        <strong className="font-semibold text-[#285d42]">
                           {formatMoney(customer.total_paid ?? 0)}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="block text-[11px] text-[#818d83]">
-                          Advance used
-                        </span>
-                        <span className="font-semibold text-sky-700">
-                          {formatMoney(customer.advance_adjustments ?? 0)}
-                        </span>
-                      </div>
+                        </strong>
+                      </span>
+                      {opening > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onOpeningBalance(customer)}
+                          className="ml-auto text-[#8b6139]"
+                        >
+                          Old{" "}
+                          <strong className="font-semibold">{formatMoney(opening)}</strong>
+                        </button>
+                      )}
                     </div>
-                    <p className="mt-2 text-xs text-[#7f8981]">
-                      Last payment:{" "}
-                      {customer.last_payment_date
-                        ? formatDate(customer.last_payment_date)
-                        : "—"}
-                    </p>
-                    <div className="mt-3 grid grid-cols-4 gap-2">
+                    <div className="mt-3 flex gap-2">
                       <button
                         type="button"
-                        className={`${mobileActionClass} col-span-2 border-[#cfe0cc] bg-[#285d42] text-white`}
+                        className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-[#285d42] text-sm font-semibold text-white shadow-sm transition active:scale-[0.98]"
                         onClick={() => onReceivePayment(customer)}
                       >
-                        <Banknote size={16} />
-                        Receive
+                        <Banknote size={17} />
+                        Receive money
                       </button>
                       <button
                         type="button"
-                        className={mobileActionClass}
-                        aria-label={`View ${customer.name} ledger`}
+                        aria-label={`${customer.name} history`}
+                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95"
                         onClick={() => onViewLedger(customer)}
                       >
-                        <BookOpen size={16} />
-                        Ledger
+                        <BookOpen size={18} />
                       </button>
                       <button
                         type="button"
-                        className={`${mobileActionClass} text-[#28734b]`}
+                        aria-label={`WhatsApp reminder to ${customer.name}`}
                         disabled={due <= 0}
-                        aria-label={`WhatsApp reminder for ${customer.name}`}
+                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#cfe6d4] bg-[#f2faf3] text-[#1f8a4c] transition active:scale-95 disabled:opacity-35"
                         onClick={() => onReminder(customer)}
                       >
-                        <MessageCircle size={16} />
-                        Remind
+                        <MessageCircle size={18} />
                       </button>
                     </div>
                   </li>
@@ -6425,47 +5969,70 @@ function PaymentsDueLedgerPage({
           </>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
-          <span>
-            Showing {filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}
-            –{Math.min(currentPage * pageSize, filtered.length)} of{" "}
-            {filtered.length} customers
-          </span>
-          <div className="flex items-center gap-2">
-            <select
-              className="h-8 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs"
-              value={pageSize}
-              onChange={(event) => setPageSize(Number(event.target.value))}
-            >
-              <option value={10}>10 / page</option>
-              <option value={25}>25 / page</option>
-              <option value={50}>50 / page</option>
-            </select>
-            <button
-              type="button"
-              className={secondaryButton}
-              disabled={currentPage <= 1}
-              onClick={() => setPage((current) => Math.max(1, current - 1))}
-            >
-              Previous
-            </button>
-            <span className="font-semibold text-[#5b665e]">
-              {currentPage} / {pageCount}
+        {pageCount > 1 || filtered.length > 10 ? (
+          <div className="flex items-center justify-between gap-3 border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#8d968e] sm:px-5">
+            <span>
+              {filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
+              {Math.min(currentPage * pageSize, filtered.length)} of {filtered.length}
             </span>
-            <button
-              type="button"
-              className={secondaryButton}
-              disabled={currentPage >= pageCount}
-              onClick={() =>
-                setPage((current) => Math.min(pageCount, current + 1))
-              }
-            >
-              Next
-            </button>
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Rows per page"
+                className="hidden h-9 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs sm:block"
+                value={pageSize}
+                onChange={(event) => setPageSize(Number(event.target.value))}
+              >
+                <option value={10}>10 / page</option>
+                <option value={25}>25 / page</option>
+                <option value={50}>50 / page</option>
+              </select>
+              <IconAction
+                label="Previous page"
+                onClick={() => setPage((current) => Math.max(1, current - 1))}
+              >
+                <ChevronDown size={17} className="rotate-90" />
+              </IconAction>
+              <span className="min-w-10 text-center font-semibold text-[#5b665e]">
+                {currentPage} / {pageCount}
+              </span>
+              <IconAction
+                label="Next page"
+                onClick={() => setPage((current) => Math.min(pageCount, current + 1))}
+              >
+                <ChevronDown size={17} className="-rotate-90" />
+              </IconAction>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#8d968e] sm:px-5">
+            {filtered.length} customer{filtered.length === 1 ? "" : "s"}
+          </div>
+        )}
       </div>
     </section>
+  );
+}
+
+function MiniStat({
+  label,
+  value,
+  tone,
+  className = "",
+}: {
+  label: string;
+  value: string;
+  tone: string;
+  className?: string;
+}) {
+  return (
+    <div
+      className={`min-w-0 rounded-[22px] border border-[#e8ece5] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5 ${className}`}
+    >
+      <p className="truncate text-xs font-semibold text-[#7a847d]">{label}</p>
+      <p className={`mt-1 truncate text-xl font-bold tracking-[-0.03em] tabular-nums ${tone}`}>
+        {value}
+      </p>
+    </div>
   );
 }
 
@@ -6488,12 +6055,10 @@ function OpeningBalanceForm({
   const customer = customers.find((item) => item.id === customerId);
   return (
     <form onSubmit={onSubmit} className="space-y-4">
-      <div className="rounded-xl border border-[#f0e4d2] bg-[#fffaf2] px-3.5 py-3 text-xs leading-5 text-[#8a6137]">
-        Opening balance is for money owed from purchases made before this
-        system. It is recorded once per customer and is <strong>not</strong> a
-        sale or a new payment. Saving again corrects the existing opening
-        balance and keeps an audit trail.
-      </div>
+      <p className="rounded-2xl bg-[#fffaf2] px-4 py-3 text-sm leading-5 text-[#8a6137]">
+        Money the customer owed <strong>before</strong> you started this app
+        (from your old notebook). Saving again replaces the old amount.
+      </p>
       <Field label="Customer" required asGroup>
         <CustomerSelect
           customers={customers}
@@ -6506,7 +6071,7 @@ function OpeningBalanceForm({
         <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#f6f8f4] px-3.5 py-3 text-xs">
           <div>
             <span className="block text-[11px] uppercase tracking-wider text-[#818d83]">
-              Existing opening
+              Old balance now
             </span>
             <span className="mt-1 block font-semibold text-[#8b6139]">
               {formatOptionalMoney(customer.opening_balance)}
@@ -6514,7 +6079,7 @@ function OpeningBalanceForm({
           </div>
           <div className="text-right">
             <span className="block text-[11px] uppercase tracking-wider text-[#818d83]">
-              Current outstanding
+              Total due now
             </span>
             <span className="mt-1 block font-semibold text-red-600">
               {formatOptionalMoney(customer.pending_balance)}
@@ -6523,7 +6088,7 @@ function OpeningBalanceForm({
         </div>
       )}
       <div className="grid grid-cols-2 gap-3">
-        <Field label="Opening balance (₹)" required>
+        <Field label="Old balance (₹)" required>
           <input
             key={customerId}
             className={inputClass}
@@ -6531,12 +6096,13 @@ function OpeningBalanceForm({
             type="number"
             min="0"
             step="0.01"
+            inputMode="decimal"
             required
             defaultValue={customer?.opening_balance ?? ""}
-            placeholder="0.00"
+            placeholder="0"
           />
         </Field>
-        <Field label="Effective date" required>
+        <Field label="As on date" required>
           <input
             className={inputClass}
             name="effectiveDate"
@@ -6546,20 +6112,20 @@ function OpeningBalanceForm({
           />
         </Field>
       </div>
-      <Field label="Notes / reason">
+      <Field label="Note">
         <input
           className={inputClass}
           name="notes"
           maxLength={500}
           defaultValue=""
-          placeholder="Example: Dues carried forward from old notebook"
+          placeholder="e.g. From old notebook"
         />
       </Field>
       <FormError message={error} />
       <ModalActions
         onCancel={onCancel}
         saving={saving}
-        submitLabel="Save opening balance"
+        submitLabel="Save"
       />
     </form>
   );
@@ -6614,7 +6180,7 @@ function ReminderModal({
           </div>
           <div className="text-right">
             <p className="text-[11px] uppercase tracking-wider text-[#818d83]">
-              Outstanding due
+              Due
             </p>
             <p className="mt-0.5 font-bold text-red-600">{formatMoney(due)}</p>
           </div>
@@ -6633,7 +6199,7 @@ function ReminderModal({
         </ErrorNotice>
       )}
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm font-medium text-[#48574c]">Reminder language</p>
+        <p className="text-sm font-medium text-[#48574c]">Language</p>
         <div className="flex rounded-xl border border-[#e2e6df] bg-white p-1">
           {(
             [
@@ -6656,7 +6222,7 @@ function ReminderModal({
           ))}
         </div>
       </div>
-      <Field label="Message (edit before opening WhatsApp)">
+      <Field label="Message (you can edit)">
         <textarea
           className={`${inputClass} h-40 resize-none py-3`}
           value={message}
@@ -6665,8 +6231,7 @@ function ReminderModal({
         />
       </Field>
       <p className="rounded-lg border border-dashed border-[#dce5da] bg-[#fbfcfa] px-3 py-2 text-xs leading-4 text-[#77857a]">
-        This opens WhatsApp with a prepared message. Nothing is sent
-        automatically — review the message and press send inside WhatsApp.
+        Opens WhatsApp. Check the message, then press send.
       </p>
       <div className="flex flex-col-reverse gap-2 border-t border-[#eef0eb] pt-4 sm:flex-row sm:justify-end">
         <button type="button" className={secondaryButton} onClick={onClose}>
@@ -6721,12 +6286,14 @@ function PaymentForm({
     Math.round(Math.max(0, paymentAmount - pendingDue) * 100) / 100;
   const advanceAfter = currentAdvance + advanceAdded;
 
+  const [showMore, setShowMore] = useState(false);
+
   return (
-    <form onSubmit={onSubmit} className="space-y-4">
+    <form onSubmit={onSubmit} className="space-y-5">
       {customers.length === 0 && (
-        <ErrorNotice>Add a customer before recording a payment.</ErrorNotice>
+        <ErrorNotice>Add a customer first.</ErrorNotice>
       )}
-      <Field label="Customer" required asGroup>
+      <Field label="From customer" required asGroup>
         <CustomerSelect
           customers={customers}
           selectedId={customerId}
@@ -6734,153 +6301,142 @@ function PaymentForm({
           includeBalances
         />
       </Field>
+
       {customer && (
-        <div className="space-y-2 rounded-xl bg-[#f6f8f4] px-3.5 py-3 text-sm">
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-[#748077]">Customer</span>
-            <span className="font-semibold text-[#405046]">
-              {customer.name}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-t border-[#e5eae2] pt-2">
-            <span className="text-[#748077]">Phone</span>
-            <span className="font-medium text-[#59685d]">
-              {customer.phone || "Not saved"}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-t border-[#e5eae2] pt-2">
-            <span className="text-[#748077]">Current outstanding due</span>
-            <span className="font-semibold text-[#8b6139]">
-              {formatOptionalMoney(customer.pending_balance)}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-t border-[#e5eae2] pt-2">
-            <span className="text-[#748077]">Current available advance</span>
-            <span className="font-semibold text-sky-700">
-              {formatMoney(currentAdvance)}
-            </span>
-          </div>
+        <div
+          className={`flex items-center justify-between rounded-2xl px-4 py-3 ${
+            pendingDue > 0 ? "bg-[#fff4f1]" : "bg-[#eef7fd]"
+          }`}
+        >
+          <span
+            className={`text-sm font-semibold ${pendingDue > 0 ? "text-[#a3503f]" : "text-[#2f6f95]"}`}
+          >
+            {pendingDue > 0 ? "Due now" : currentAdvance > 0 ? "Advance now" : "No due"}
+          </span>
+          <span
+            className={`text-xl font-bold tabular-nums ${pendingDue > 0 ? "text-red-600" : "text-sky-700"}`}
+          >
+            {formatMoney(pendingDue > 0 ? pendingDue : currentAdvance)}
+          </span>
         </div>
       )}
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="Payment date & time" required>
-          <input
-            className={inputClass}
-            type="datetime-local"
-            name="paidAt"
-            defaultValue={localDateTimeInputValue()}
-            required
-          />
-        </Field>
-        <Field label="Payment amount (₹)" required>
-          <input
-            className={inputClass}
-            type="number"
-            name="amount"
-            min="0.01"
-            step="0.01"
-            required
-            value={amount}
-            onChange={(event) => setAmount(event.target.value)}
-            placeholder="0.00"
-          />
-        </Field>
-      </div>
+
       <div>
-        <p className="text-sm font-medium text-[#48574c]">Payment method</p>
-        <div className="mt-1.5 grid grid-cols-2 gap-2">
+        <div className="flex items-end justify-between gap-2">
+          <label htmlFor="payment-amount" className="text-sm font-medium text-[#48574c]">
+            Amount received (₹) <span className="text-[#ad6a42]">*</span>
+          </label>
+          {pendingDue > 0 && (
+            <button
+              type="button"
+              onClick={() => setAmount(String(pendingDue))}
+              className="h-8 rounded-full border border-[#cfe0cc] bg-[#f2f8f1] px-3 text-xs font-semibold text-[#285d42] active:scale-95"
+            >
+              Full due
+            </button>
+          )}
+        </div>
+        <input
+          id="payment-amount"
+          className={`${inputClass} !h-14 text-2xl font-bold`}
+          type="number"
+          inputMode="decimal"
+          name="amount"
+          min="0.01"
+          step="0.01"
+          required
+          value={amount}
+          onChange={(event) => setAmount(event.target.value)}
+          placeholder="0"
+        />
+        <div className="mt-2 grid grid-cols-4 gap-1.5">
           {(
             [
               ["cash", "Cash"],
               ["upi", "UPI"],
-              ["bank", "Bank transfer"],
+              ["bank", "Bank"],
               ["other", "Other"],
             ] as const
-          ).map(([method, label]) => {
-            const active = paymentMethod === method;
-            return (
-              <button
-                key={method}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setPaymentMethod(method)}
-                className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
-                  active
-                    ? "border-[#8eae94] bg-[#edf4eb] text-[#285d42] ring-2 ring-[#e7f0e7]"
-                    : "border-[#e2e6df] bg-white text-[#6c796f] hover:bg-[#f7f9f5]"
-                }`}
-              >
-                {method === "cash" ? (
-                  <Banknote size={15} />
-                ) : method === "upi" ? (
-                  <IndianRupee size={15} />
-                ) : (
-                  <HandCoins size={15} />
-                )}
-                {label}
-              </button>
-            );
-          })}
+          ).map(([method, label]) => (
+            <button
+              key={method}
+              type="button"
+              aria-pressed={paymentMethod === method}
+              onClick={() => setPaymentMethod(method)}
+              className={`h-10 rounded-xl border text-sm font-semibold transition active:scale-95 ${
+                paymentMethod === method
+                  ? "border-[#285d42] bg-[#285d42] text-white"
+                  : "border-[#e2e6df] bg-white text-[#6c796f]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
         <input type="hidden" name="paymentMethod" value={paymentMethod} />
-      </div>
-      <Field label="Reference / transaction ID">
-        <input
-          className={inputClass}
-          name="reference"
-          maxLength={160}
-          placeholder="UPI reference, bank reference, receipt number (optional)"
-        />
-      </Field>
-      <div className="rounded-xl border border-[#e8eee6] bg-[#f7faf6] p-4 text-sm">
-        <div className="flex items-center justify-between text-[#6c796f]">
-          <span>Payment received</span>
-          <span className="font-semibold text-[#285d42]">
-            {formatMoney(paymentAmount)}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-between text-[#6c796f]">
-          <span>Applied to outstanding due</span>
-          <span className="font-semibold text-[#8b6139]">
-            {formatMoney(appliedToDue)}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-between text-[#6c796f]">
-          <span>Remaining due after payment</span>
-          <span
-            className={`font-semibold ${
-              remainingDue > 0 ? "text-red-600" : "text-emerald-700"
+        {customer && paymentAmount > 0 && (
+          <p
+            className={`mt-2 rounded-xl px-3 py-2 text-sm font-semibold ${
+              remainingDue > 0
+                ? "bg-[#fff4f1] text-[#b4412f]"
+                : advanceAdded > 0
+                  ? "bg-sky-50 text-sky-700"
+                  : "bg-emerald-50 text-emerald-700"
             }`}
           >
-            {formatMoney(remainingDue)}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-between border-t border-[#e7ede5] pt-2 text-[#6c796f]">
-          <span>Added to advance</span>
-          <span className="font-semibold text-sky-700">
-            {formatMoney(advanceAdded)}
-          </span>
-        </div>
-        <div className="mt-1 flex items-center justify-between text-[#6c796f]">
-          <span>Advance balance after payment</span>
-          <span className="font-semibold text-sky-700">
-            {formatMoney(advanceAfter)}
-          </span>
+            {remainingDue > 0
+              ? `${formatMoney(remainingDue)} will still be due`
+              : advanceAdded > 0
+                ? `${pendingDue > 0 ? "Due cleared ✓ · " : ""}${formatMoney(advanceAdded)} kept as advance${currentAdvance > 0 ? ` (total ${formatMoney(advanceAfter)})` : ""}`
+                : "Due fully cleared ✓"}
+          </p>
+        )}
+        {appliedToDue > 0 && remainingDue > 0 && (
+          <p className="mt-1 px-1 text-xs text-[#8a948c]">
+            {formatMoney(appliedToDue)} goes to the due.
+          </p>
+        )}
+      </div>
+
+      <div>
+        <button
+          type="button"
+          aria-expanded={showMore}
+          onClick={() => setShowMore((current) => !current)}
+          className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#516056]"
+        >
+          More options (date, UPI ref, note)
+          <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
+        </button>
+        <div hidden={!showMore} className="mt-2 space-y-3">
+          <Field label="Date & time" required>
+            <input
+              className={inputClass}
+              type="datetime-local"
+              name="paidAt"
+              defaultValue={localDateTimeInputValue()}
+              required
+            />
+          </Field>
+          <Field label="UPI / bank reference">
+            <input
+              className={inputClass}
+              name="reference"
+              maxLength={160}
+              placeholder="Optional"
+            />
+          </Field>
+          <Field label="Note">
+            <input
+              className={inputClass}
+              name="notes"
+              maxLength={500}
+              placeholder="Optional"
+            />
+          </Field>
         </div>
       </div>
-      <p className="rounded-lg border border-dashed border-[#dce5da] bg-[#fbfcfa] px-3 py-2 text-xs leading-4 text-[#77857a]">
-        Payments settle outstanding dues first. Any excess is saved as customer
-        advance and automatically adjusted on the next sale. A payment does not
-        create a sale.
-      </p>
-      <Field label="Notes">
-        <input
-          className={inputClass}
-          name="notes"
-          maxLength={500}
-          placeholder="Optional payment note"
-        />
-      </Field>
+
       <FormError message={error} />
       <ModalActions
         onCancel={onCancel}
@@ -6954,13 +6510,13 @@ function LedgerView({
   });
 
   const entryTypeLabel = (entry: LedgerEntry) => {
-    if (entry.kind === "opening") return "Opening balance";
+    if (entry.kind === "opening") return "Old balance";
     if (entry.kind === "sale") {
-      if (entry.credit_applied > 0) return "Advance adjusted against sale";
-      if (entry.overpaid_amount > 0) return "Advance received";
-      if (entry.credit >= entry.debit) return "Full payment";
-      if (entry.credit > 0) return "Partial payment";
-      return "Sale";
+      if (entry.credit_applied > 0) return "Sale (advance used)";
+      if (entry.overpaid_amount > 0) return "Sale (extra paid)";
+      if (entry.credit >= entry.debit) return "Sale (fully paid)";
+      if (entry.credit > 0) return "Sale (part paid)";
+      return "Sale (not paid)";
     }
     return "Payment received";
   };
@@ -6982,9 +6538,9 @@ function LedgerView({
         "Description",
         "Sale / payment reference",
         "Payment method",
-        "Debit",
-        "Credit",
-        "Running balance",
+        "Bill amount",
+        "Paid",
+        "Balance after (due +, advance -)",
       ],
       filteredEntries.map((entry) => [
         entry.date,
@@ -7028,12 +6584,11 @@ function LedgerView({
         .legend{margin-top:14px;color:#68756b;font-size:10px}.print{margin-top:18px;font-size:11px}
         @media print{button{display:none}}
       </style></head><body>
-      <h1>Karumbu Sakkarai · Customer Ledger</h1>
+      <h1>Karumbu Sakkarai · Customer account</h1>
       <div class="meta">${escapeHtml(customer.name)} · ${escapeHtml(customer.phone || "No phone")} · Generated ${escapeHtml(new Date().toLocaleString("en-IN"))}</div>
-      <div class="sum">Outstanding due: ${escapeHtml(formatMoney(customer.pending_balance ?? 0))} &nbsp; | &nbsp; Available advance: ${escapeHtml(formatMoney(customer.advance_balance ?? 0))}</div>
-      <table><thead><tr><th>Date</th><th>Transaction</th><th>Reference</th><th>Method</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Running balance</th></tr></thead><tbody>${rows}</tbody></table>
-      <div class="legend">Debit increases what the customer owes. Credit reduces dues first and then becomes advance. Balance shows − for due and + for advance.</div>
-      <div class="print"><button onclick="window.print()">Print this ledger</button></div>
+      <div class="sum">Due: ${escapeHtml(formatMoney(customer.pending_balance ?? 0))} &nbsp; | &nbsp; Advance: ${escapeHtml(formatMoney(customer.advance_balance ?? 0))}</div>
+      <table><thead><tr><th>Date</th><th>Transaction</th><th>Reference</th><th>Method</th><th class="num">Bill</th><th class="num">Paid</th><th class="num">Balance after</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="print"><button onclick="window.print()">Print</button></div>
       </body></html>`);
     printWindow.document.close();
     printWindow.focus();
@@ -7042,284 +6597,307 @@ function LedgerView({
   const totalDebit = filteredEntries.reduce((sum, entry) => sum + entry.debit, 0);
   const totalCredit = filteredEntries.reduce((sum, entry) => sum + entry.credit, 0);
 
+  const [showFilters, setShowFilters] = useState(false);
+  const extraFilters =
+    (fromDate ? 1 : 0) + (toDate ? 1 : 0) + (methodFilter !== "all" ? 1 : 0) + (search ? 1 : 0);
+
   return (
     <div>
-      <div className="mb-5 flex flex-col justify-between gap-4 rounded-2xl bg-[#f5f8f3] p-4 sm:flex-row sm:items-center">
-        <div className="flex min-w-0 items-center gap-3">
-          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-white text-sm font-semibold text-[#52755a] shadow-sm">
-            {customer.name.trim().charAt(0).toUpperCase()}
-          </span>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold text-[#2d3d32]">
-              {customer.name}
-            </p>
-            <p className="mt-0.5 truncate text-xs text-[#849087]">
-              {customer.phone || customer.address || "Customer account"}
-            </p>
-          </div>
+      <div
+        className={`flex items-center gap-3 rounded-2xl p-4 ${
+          hasDue ? "bg-[#fff4f1]" : hasAdvance ? "bg-[#eef7fd]" : "bg-[#f1f7f0]"
+        }`}
+      >
+        <CustomerAvatar
+          name={customer.name}
+          tone={hasDue ? "due" : hasAdvance ? "advance" : "clear"}
+        />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[15px] font-semibold text-[#25372c]">
+            {customer.name}
+          </p>
+          <p className="truncate text-xs text-[#7d887f]">
+            {customer.phone || "No phone"}
+          </p>
         </div>
-        <div className="flex shrink-0 gap-5 text-right">
-          <div>
-            <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-[#849087]">
-              Due
-            </p>
-            <p className={`mt-1 text-sm font-bold ${hasDue ? "text-red-600" : "text-emerald-700"}`}>
-              {formatMoney(customer.pending_balance ?? 0)}
-            </p>
-          </div>
-          <div>
-            <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-[#849087]">
-              Advance
-            </p>
-            <p className={`mt-1 text-sm font-bold ${hasAdvance ? "text-sky-700" : "text-[#8d968e]"}`}>
-              {formatMoney(customer.advance_balance ?? 0)}
-            </p>
-          </div>
+        <div className="shrink-0 text-right">
+          <p
+            className={`text-xl font-bold tabular-nums ${
+              hasDue ? "text-red-600" : hasAdvance ? "text-sky-700" : "text-emerald-700"
+            }`}
+          >
+            {formatMoney(
+              hasDue
+                ? (customer.pending_balance as number)
+                : hasAdvance
+                  ? (customer.advance_balance as number)
+                  : 0,
+            )}
+          </p>
+          <p
+            className={`text-[11px] font-semibold uppercase tracking-wide ${
+              hasDue ? "text-red-400" : hasAdvance ? "text-sky-500" : "text-emerald-600"
+            }`}
+          >
+            {hasDue ? "Due" : hasAdvance ? "Advance" : "Settled"}
+          </p>
         </div>
       </div>
 
-      <div className="mb-4 flex flex-wrap gap-2">
+      <div className="mt-3 flex gap-2">
         <button
           type="button"
-          className={primaryButton}
-          disabled={customer.pending_balance === null}
+          className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-[#285d42] text-sm font-semibold text-white shadow-sm transition active:scale-[0.98]"
           onClick={onReceivePayment}
         >
-          <Banknote size={16} />
-          Receive payment / advance
+          <Banknote size={17} />
+          Receive money
         </button>
         <button
           type="button"
-          className={`${secondaryButton} text-[#28734b]`}
-          disabled={!hasDue || !safeWhatsAppPhone(customer.phone)}
-          title={
-            hasDue
-              ? "Review and open WhatsApp reminder"
-              : "No outstanding due to remind"
-          }
+          aria-label="WhatsApp reminder"
+          title="WhatsApp reminder"
+          disabled={!hasDue}
           onClick={onReminder}
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#cfe6d4] bg-[#f2faf3] text-[#1f8a4c] transition active:scale-95 disabled:opacity-35"
         >
-          <MessageCircle size={16} />
-          WhatsApp reminder
+          <MessageCircle size={18} />
         </button>
         <button
           type="button"
-          className={secondaryButton}
+          aria-label="Print"
+          title="Print"
           onClick={printLedger}
-          disabled={filteredEntries.length === 0}
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95"
         >
-          <Printer size={16} />
-          Print
+          <Printer size={18} />
         </button>
         <button
           type="button"
-          className={secondaryButton}
+          aria-label="Download as Excel (CSV)"
+          title="Download as Excel (CSV)"
           onClick={exportLedger}
           disabled={filteredEntries.length === 0}
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95 disabled:opacity-40"
         >
-          <Download size={16} />
-          Export CSV
+          <Download size={18} />
         </button>
       </div>
 
-      <div className="mb-4 grid gap-2 rounded-xl border border-[#e8ece5] bg-[#fbfcfa] p-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="relative lg:col-span-2">
-          <Search
-            size={14}
-            className="absolute left-3 top-1/2 -translate-y-1/2 text-[#959d96]"
-          />
-          <input
-            className="h-9 w-full rounded-lg border border-[#e2e6df] bg-white pl-8 pr-3 text-xs outline-none focus:border-[#9ab59e]"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search reference, description, or transaction ID…"
-          />
+      <div className="mt-4 flex items-center gap-2">
+        <div className="-mx-1 flex flex-1 gap-1.5 overflow-x-auto px-1 [scrollbar-width:none]">
+          {(
+            [
+              ["all", "All"],
+              ["sale", "Sales"],
+              ["payment", "Payments"],
+              ["opening", "Old balance"],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={kindFilter === value}
+              onClick={() => setKindFilter(value)}
+              className={`h-9 shrink-0 rounded-full border px-3.5 text-xs font-semibold transition active:scale-95 ${
+                kindFilter === value
+                  ? "border-[#285d42] bg-[#285d42] text-white"
+                  : "border-[#e2e6df] bg-white text-[#5f6c63]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <input
-            type="date"
-            aria-label="Ledger from date"
-            className="h-9 min-w-0 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs text-[#526157]"
-            value={fromDate}
-            onChange={(event) => setFromDate(event.target.value)}
-          />
-          <input
-            type="date"
-            aria-label="Ledger to date"
-            className="h-9 min-w-0 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs text-[#526157]"
-            value={toDate}
-            onChange={(event) => setToDate(event.target.value)}
-          />
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <select
-            className="h-9 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs text-[#526157]"
-            value={kindFilter}
-            onChange={(event) =>
-              setKindFilter(
-                event.target.value as "all" | "sale" | "payment" | "opening",
-              )
-            }
-          >
-            <option value="all">All types</option>
-            <option value="sale">Sales</option>
-            <option value="payment">Payments</option>
-            <option value="opening">Opening balance</option>
-          </select>
-          <select
-            className="h-9 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs text-[#526157]"
-            value={methodFilter}
-            onChange={(event) =>
-              setMethodFilter(event.target.value as "all" | PaymentMethod)
-            }
-          >
-            <option value="all">All methods</option>
-            <option value="cash">Cash</option>
-            <option value="upi">UPI</option>
-            <option value="bank">Bank transfer</option>
-            <option value="other">Other</option>
-          </select>
-        </div>
+        <button
+          type="button"
+          aria-label="More filters"
+          aria-expanded={showFilters}
+          onClick={() => setShowFilters((current) => !current)}
+          className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition ${
+            showFilters || extraFilters
+              ? "border-[#285d42] bg-[#f0f5ef] text-[#285d42]"
+              : "border-[#e2e6df] bg-white text-[#5f6c63]"
+          }`}
+        >
+          <SlidersHorizontal size={15} />
+          {extraFilters > 0 && (
+            <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#285d42] px-1 text-[10px] text-white">
+              {extraFilters}
+            </span>
+          )}
+        </button>
       </div>
 
-      <FormError message={error} />
-      <p className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#7f8981]">
-        <span>Debit = amount added to due</span>
-        <span className="text-[#c2c9c1]">·</span>
-        <span>Credit = payment received</span>
-        <span className="text-[#c2c9c1]">·</span>
-        <span><strong className="text-red-600">−</strong> due balance</span>
-        <span className="text-[#c2c9c1]">·</span>
-        <span><strong className="text-sky-700">+</strong> advance balance</span>
-      </p>
-      {loading ? (
-        <div className="flex items-center justify-center gap-2 py-12 text-sm text-[#7c867e]">
-          <LoaderCircle size={17} className="animate-spin" />
-          Loading ledger…
-        </div>
-      ) : entries.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[#dfe5dc] px-4 py-10 text-center">
-          <ShoppingBag className="mx-auto text-[#8ca18d]" size={22} />
-          <p className="mt-3 text-sm font-semibold text-[#405046]">
-            No transactions yet
-          </p>
-          <p className="mt-1 text-xs text-[#8a938c]">
-            Sales, opening balances, and payments for this customer will appear
-            here.
-          </p>
-        </div>
-      ) : filteredEntries.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[#dfe5dc] px-4 py-10 text-center">
-          <Search className="mx-auto text-[#8ca18d]" size={22} />
-          <p className="mt-3 text-sm font-semibold text-[#405046]">
-            No transactions match these filters
-          </p>
-          <p className="mt-1 text-xs text-[#8a938c]">
-            Clear the date, type, method, or search filters.
-          </p>
-        </div>
-      ) : (
-        <div className="max-h-[460px] overflow-auto">
-          <div className="grid grid-cols-[minmax(0,1fr)_88px] gap-3 border-b border-[#eef0eb] pb-2 text-[11px] font-semibold uppercase tracking-[0.13em] text-[#929b93] sm:grid-cols-[100px_minmax(0,1fr)_80px_90px_100px]">
-            <span>Date</span>
-            <span>Transaction</span>
-            <span className="hidden text-right sm:block">Debit</span>
-            <span className="hidden text-right sm:block">Credit</span>
-            <span className="text-right">Balance</span>
-          </div>
-          <div className="divide-y divide-[#f0f1ed]">
-            {filteredEntries.map((entry) => {
-              const balance = balancesById.get(`${entry.kind}-${entry.id}`) ?? 0;
-              return (
-                <div
-                  key={`${entry.kind}-${entry.id}`}
-                  className="grid grid-cols-[minmax(0,1fr)_88px] items-center gap-3 py-3.5 sm:grid-cols-[100px_minmax(0,1fr)_80px_90px_100px]"
-                >
-                  <span className="text-xs text-[#7f8981]">
-                    {formatDate(entry.date)}
-                    <span className="mt-0.5 block text-[11px] text-[#a0a79f]">
-                      {entryTime(entry)}
-                    </span>
-                  </span>
-                  <span className="flex min-w-0 items-start gap-2">
-                    <span
-                      className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
-                        entry.kind === "sale"
-                          ? "bg-[#f7efe4] text-[#a27643]"
-                          : entry.kind === "opening"
-                            ? "bg-[#f3f0e8] text-[#8b6139]"
-                            : "bg-[#edf4eb] text-[#5e8063]"
-                      }`}
-                    >
-                      {entry.kind === "sale" ? (
-                        <ArrowUpRight size={13} />
-                      ) : entry.kind === "opening" ? (
-                        <BookOpen size={13} />
-                      ) : (
-                        <ArrowDownLeft size={13} />
-                      )}
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block truncate text-xs font-medium text-[#465449]">
-                        {entryTypeLabel(entry)}
-                      </span>
-                      <span className="mt-0.5 block truncate text-[11px] text-[#929b93]">
-                        {entry.description}
-                      </span>
-                      <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#929b93]">
-                        <span className="rounded bg-[#f3f5f1] px-1.5 py-0.5">
-                          {entry.payment_method
-                            ? paymentMethodLabel(entry.payment_method)
-                            : "Ledger"}
-                        </span>
-                        <span title={entry.id}>
-                          ID: {entry.id.slice(0, 8).toUpperCase()}
-                        </span>
-                        {entry.reference && (
-                          <span className="truncate">Ref: {entry.reference}</span>
-                        )}
-                        {entry.kind === "sale" && ledgerAdvanceNote(entry) && (
-                          <span className="font-medium text-sky-700">
-                            {ledgerAdvanceNote(entry)}
-                          </span>
-                        )}
-                      </span>
-                      <span className="mt-0.5 block text-[11px] text-[#929b93] sm:hidden">
-                        {entry.debit
-                          ? `Debit ${formatMoney(entry.debit)}`
-                          : `Credit ${formatMoney(entry.credit)}`}
-                      </span>
-                    </span>
-                  </span>
-                  <span className="hidden text-right text-xs text-[#59685d] sm:block">
-                    {entry.debit ? formatMoney(entry.debit) : "—"}
-                  </span>
-                  <span className="hidden text-right text-xs text-[#59685d] sm:block">
-                    {entry.credit ? formatMoney(entry.credit) : "—"}
-                  </span>
-                  <span
-                    className={`text-right text-xs font-semibold ${
-                      balance > 0
-                        ? "text-red-600"
-                        : balance < 0
-                          ? "text-sky-700"
-                          : "text-[#59685d]"
-                    }`}
-                  >
-                    {formatSignedBalance(balance)}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-          <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#e5e9e2] bg-[#f8faf7] px-2 py-2.5 text-xs font-semibold text-[#59685d]">
-            <span>{filteredEntries.length} transactions in this view</span>
-            <span>
-              Debit {formatMoney(totalDebit)} · Credit {formatMoney(totalCredit)}
-            </span>
-          </div>
+      {showFilters && (
+        <div className="mt-2 grid grid-cols-2 gap-2 rounded-2xl bg-[#f7f9f5] p-3">
+          <input
+            type="search"
+            className={`${inputClass} col-span-2 !mt-0`}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Search note or UPI ref"
+            aria-label="Search"
+          />
+          <label className="text-xs font-semibold text-[#6d7a71]">
+            From
+            <input
+              type="date"
+              className={`${inputClass} !mt-1`}
+              value={fromDate}
+              onChange={(event) => setFromDate(event.target.value)}
+            />
+          </label>
+          <label className="text-xs font-semibold text-[#6d7a71]">
+            To
+            <input
+              type="date"
+              className={`${inputClass} !mt-1`}
+              value={toDate}
+              onChange={(event) => setToDate(event.target.value)}
+            />
+          </label>
+          <label className="col-span-2 text-xs font-semibold text-[#6d7a71]">
+            Paid by
+            <select
+              className={`${inputClass} !mt-1`}
+              value={methodFilter}
+              onChange={(event) =>
+                setMethodFilter(event.target.value as "all" | PaymentMethod)
+              }
+            >
+              <option value="all">Any method</option>
+              <option value="cash">Cash</option>
+              <option value="upi">UPI</option>
+              <option value="bank">Bank</option>
+              <option value="other">Other</option>
+            </select>
+          </label>
+          {extraFilters > 0 && (
+            <button
+              type="button"
+              className="col-span-2 justify-self-start text-xs font-semibold text-[#285d42] underline underline-offset-4"
+              onClick={() => {
+                setSearch("");
+                setFromDate("");
+                setToDate("");
+                setMethodFilter("all");
+              }}
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       )}
+
+      {error && (
+        <div className="mt-3">
+          <FormError message={error} />
+        </div>
+      )}
+
+      <div className="mt-3 overflow-hidden rounded-2xl border border-[#eceee9]">
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 py-12 text-sm text-[#7c867e]">
+            <LoaderCircle size={17} className="animate-spin" />
+            Loading history…
+          </div>
+        ) : filteredEntries.length === 0 ? (
+          <div className="py-10 text-center">
+            <BookOpen className="mx-auto text-[#8ca18d]" size={22} />
+            <p className="mt-2 text-sm font-semibold text-[#405046]">
+              {entries.length === 0 ? "Nothing here yet" : "Nothing matches"}
+            </p>
+          </div>
+        ) : (
+          <ul className="divide-y divide-[#f0f2ed]">
+            {filteredEntries.map((entry) => {
+              const running = balancesById.get(`${entry.kind}-${entry.id}`) ?? 0;
+              const isSale = entry.kind === "sale";
+              const isOpening = entry.kind === "opening";
+              return (
+                <li key={`${entry.kind}-${entry.id}`} className="flex gap-3 px-3.5 py-3">
+                  <span
+                    className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                      isSale
+                        ? "bg-amber-50 text-amber-700"
+                        : isOpening
+                          ? "bg-[#f8f1e7] text-[#8b6139]"
+                          : "bg-emerald-50 text-emerald-700"
+                    }`}
+                  >
+                    {isSale ? (
+                      <ShoppingBag size={16} />
+                    ) : isOpening ? (
+                      <BookOpen size={16} />
+                    ) : (
+                      <Banknote size={16} />
+                    )}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="truncate text-sm font-semibold text-[#2f3f33]">
+                        {isSale
+                          ? entry.sale_unit === "bulk"
+                            ? `Sale · ${entry.sale_quantity} kg`
+                            : `Sale · ${entry.sale_quantity} × ${entry.sale_unit}`
+                          : isOpening
+                            ? "Old balance"
+                            : `Paid · ${entry.payment_method ? paymentMethodLabel(entry.payment_method) : "Cash"}`}
+                      </p>
+                      <p
+                        className={`shrink-0 text-sm font-bold tabular-nums ${
+                          isSale || isOpening ? "text-[#2f3f33]" : "text-[#285d42]"
+                        }`}
+                      >
+                        {isSale || isOpening
+                          ? formatMoney(entry.debit)
+                          : `+${formatMoney(entry.credit)}`}
+                      </p>
+                    </div>
+                    <div className="mt-0.5 flex items-start justify-between gap-2 text-xs">
+                      <span className="min-w-0 text-[#88948a]">
+                        {formatShortDate(entry.date)} · {entryTime(entry)}
+                        {isSale && entry.credit > 0 && (
+                          <span className="text-[#285d42]">
+                            {" "}· paid {formatMoney(entry.credit)}
+                          </span>
+                        )}
+                        {entry.reference && (
+                          <span className="block truncate">Ref: {entry.reference}</span>
+                        )}
+                        {isSale && ledgerAdvanceNote(entry) && (
+                          <span className="block text-sky-700">{ledgerAdvanceNote(entry)}</span>
+                        )}
+                      </span>
+                      <span
+                        className={`shrink-0 font-semibold ${
+                          running > 0
+                            ? "text-red-500"
+                            : running < 0
+                              ? "text-sky-600"
+                              : "text-[#98a19a]"
+                        }`}
+                      >
+                        {formatSignedBalance(running)}
+                      </span>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {filteredEntries.length > 0 && (
+          <div className="flex items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fafbf8] px-3.5 py-2.5 text-xs text-[#6f7b72]">
+            <span>{filteredEntries.length} entries</span>
+            <span>
+              Bills <strong className="text-[#334238]">{formatMoney(totalDebit)}</strong>
+              {" · "}Paid <strong className="text-[#285d42]">{formatMoney(totalCredit)}</strong>
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
