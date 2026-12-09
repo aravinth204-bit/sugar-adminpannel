@@ -826,7 +826,7 @@ export async function addDailySale(input: {
     p_quantity: input.quantity,
     p_rate_per_unit: input.ratePerUnit,
     p_amount_paid: input.amountPaid ?? 0,
-    p_sale_date: input.saleDate || new Date().toISOString().slice(0, 10),
+    p_sale_date: input.saleDate || getBusinessDate(),
     p_notes: input.notes?.trim() || null,
     p_discount: discount,
     p_payment_method: input.paymentMethod ?? "cash",
@@ -883,7 +883,7 @@ export async function updateSale(input: {
     p_amount_paid: input.amountPaid ?? 0,
     p_discount: discount,
     p_payment_method: input.paymentMethod ?? "cash",
-    p_sale_date: input.saleDate || new Date().toISOString().slice(0, 10),
+    p_sale_date: input.saleDate || getBusinessDate(),
     p_notes: input.notes?.trim() || null,
   });
   const result = requireData(data, error);
@@ -962,7 +962,7 @@ export async function recordStandalonePayment(input: {
       p_customer_id: input.customerId,
       p_amount: Math.round(input.amount * 100) / 100,
       p_payment_date:
-        input.paymentDate || new Date().toISOString().slice(0, 10),
+        input.paymentDate || getBusinessDate(),
       p_notes: input.notes?.trim() || null,
       p_payment_method: input.paymentMethod ?? "cash",
       p_reference: input.reference?.trim() || null,
@@ -989,7 +989,7 @@ export async function setOpeningBalance(input: {
       p_customer_id: input.customerId,
       p_amount: Math.round(input.amount * 100) / 100,
       p_effective_date:
-        input.effectiveDate || new Date().toISOString().slice(0, 10),
+        input.effectiveDate || getBusinessDate(),
       p_notes: input.notes?.trim() || null,
     },
   );
