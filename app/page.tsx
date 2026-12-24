@@ -11,6 +11,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
   CircleHelp,
   Download,
   Edit,
@@ -124,6 +125,7 @@ function formatMetric(
   amount: number | null | undefined,
   loading: boolean,
   stale: boolean,
+  countUp = false,
 ) {
   if (loading) {
     return (
@@ -135,7 +137,33 @@ function formatMetric(
     );
   }
   if (stale || amount == null) return t("Unavailable");
-  return formatMoney(amount);
+  return countUp ? <CountUp amount={amount} /> : formatMoney(amount);
+}
+
+/** Set after the first count, so it runs once per app open and not on refresh. */
+let countUpDone = false;
+
+function CountUp({ amount }: { amount: number }) {
+  const [progress, setProgress] = useState(() =>
+    countUpDone || window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? 1
+      : 0,
+  );
+
+  useEffect(() => {
+    if (countUpDone) return;
+    const start = performance.now();
+    let frame = requestAnimationFrame(function step(now) {
+      const next = Math.min(1, Math.max(0, (now - start) / 500));
+      setProgress((current) => Math.max(current, next));
+      if (next < 1) frame = requestAnimationFrame(step);
+      else countUpDone = true;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  if (progress === 1) return formatMoney(amount);
+  return formatMoney(Math.round(amount * (1 - (1 - progress) ** 3)));
 }
 
 function formatDate(value: string) {
@@ -239,8 +267,29 @@ type ModalKind =
   | "shop-settings"
   | null;
 
+type Question = {
+  title: string;
+  detail: string;
+  yes: string;
+  no: string;
+  answer: (yes: boolean) => void;
+};
+
+/** Chrome's install event; not in TypeScript's DOM types. */
+type InstallPrompt = Event & { prompt: () => Promise<unknown> };
+
 export default function Home() {
   const language = useLanguage();
+  // Kept here, not in the menu: the browser may offer this before sign-in.
+  const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null);
+  useEffect(() => {
+    const onPrompt = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as InstallPrompt);
+    };
+    window.addEventListener("beforeinstallprompt", onPrompt);
+    return () => window.removeEventListener("beforeinstallprompt", onPrompt);
+  }, []);
   const [configured, setConfigured] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
@@ -523,6 +572,8 @@ export default function Home() {
 
   const dailyTotals: DailyTotals | undefined =
     dashboardData?.dailyTotals[businessDate];
+  // Also before the first request starts, or "Unavailable" flashes.
+  const homeLoading = dataLoading || (!dashboardData && !dataError);
   const dailySales = dashboardData ? dailyTotals?.sales ?? 0 : null;
   const dailyCollection = dashboardData ? dailyTotals?.collection ?? 0 : null;
 
@@ -532,6 +583,9 @@ export default function Home() {
         customers.find((customer) => customer.id === savedSale.customer_id),
       )
     : null;
+
+  // Columns of the bottom menu; 2 is the + button. Stock is a tab inside Sales.
+  const navColumn = { overview: 0, customers: 1, payments: 3, sales: 4, stock: 4 }[activeTab];
 
   const monthKey = businessDate.slice(0, 7);
   const monthLabel = new Intl.DateTimeFormat(dateLocale(), {
@@ -613,10 +667,37 @@ export default function Home() {
   // Set once something is typed in the open form.
   const formDirty = useRef(false);
 
+  const [question, setQuestion] = useState<Question | null>(null);
+
+  /** Asks in the app's own popup; false when it is closed in any other way. */
+  function ask(details: Omit<Question, "answer">) {
+    return new Promise<boolean>((resolve) => {
+      setQuestion({
+        ...details,
+        answer: (yes) => {
+          setQuestion(null);
+          resolve(yes);
+        },
+      });
+    });
+  }
+
   /** Close by back button, backdrop or Escape: easy to do by accident. */
-  function dismissModal() {
+  async function dismissModal() {
+    // Escape and "back" reach the form too while the question is open.
+    if (question) return question.answer(false);
     if (saving) return;
-    if (formDirty.current && !window.confirm(t("Close without saving?"))) return;
+    if (
+      formDirty.current &&
+      !(await ask({
+        title: t("Close without saving?"),
+        detail: t("What you typed will be lost."),
+        yes: t("Close"),
+        no: t("Keep typing"),
+      }))
+    ) {
+      return;
+    }
     closeModal();
   }
 
@@ -624,7 +705,8 @@ export default function Home() {
   // anything is open, one extra history entry is there for "back" to use up.
   const layerOpen =
     authenticated &&
-    (modal !== null ||
+    (question !== null ||
+      modal !== null ||
       mobileMenu ||
       viewingCustomer !== null ||
       activeTab !== "overview");
@@ -633,7 +715,8 @@ export default function Home() {
   const [backPresses, setBackPresses] = useState(0);
   const goBack = useRef(() => {});
   goBack.current = () => {
-    if (modal) dismissModal();
+    if (question) question.answer(false);
+    else if (modal) void dismissModal();
     else if (mobileMenu) setMobileMenu(false);
     else if (viewingCustomer) closeCustomerPage();
     else setActiveTab("overview");
@@ -973,9 +1056,12 @@ export default function Home() {
   async function handleDeleteCustomer(customer: Customer) {
     if (
       saving ||
-      !window.confirm(
-        t("Delete {name}? Their cancelled sales are deleted too. This cannot be undone.", { name: customer.name }),
-      )
+      !(await ask({
+        title: t("Delete {name}?", { name: customer.name }),
+        detail: t("Their cancelled sales are deleted too. This cannot be undone."),
+        yes: t("Delete"),
+        no: t("Cancel"),
+      }))
     ) {
       return;
     }
@@ -1002,9 +1088,12 @@ export default function Home() {
   async function handleDeletePayment(entry: LedgerEntry) {
     if (
       saving ||
-      !window.confirm(
-        t("Delete the payment of {amount} on {date}? The customer's due will go up by this amount.", { amount: formatMoney(entry.credit), date: formatDate(entry.date) }),
-      )
+      !(await ask({
+        title: t("Delete this {amount} payment?", { amount: formatMoney(entry.credit) }),
+        detail: t("Received on {date}. The customer's due will go up by this amount.", { date: formatDate(entry.date) }),
+        yes: t("Delete"),
+        no: t("Cancel"),
+      }))
     ) {
       return;
     }
@@ -1031,9 +1120,12 @@ export default function Home() {
   async function handleDeleteStock(entry: StockEntry) {
     if (
       saving ||
-      !window.confirm(
-        t("Delete the stock entry of {quantity} ({size}) added on {date}?", { quantity: Number(entry.quantity), size: t(STOCK_UNIT_META[entry.stock_unit].shortLabel), date: formatDate(entry.added_on) }),
-      )
+      !(await ask({
+        title: t("Delete this stock entry?"),
+        detail: t("{quantity} ({size}) added on {date}. Stock in hand will go down by this much.", { quantity: Number(entry.quantity), size: t(STOCK_UNIT_META[entry.stock_unit].shortLabel), date: formatDate(entry.added_on) }),
+        yes: t("Delete"),
+        no: t("Cancel"),
+      }))
     ) {
       return;
     }
@@ -1153,13 +1245,13 @@ export default function Home() {
             <h1 className="text-3xl font-bold tracking-[-0.04em]">
               {t("Welcome back")}
             </h1>
-            <p className="mt-2 text-sm leading-6 text-[#7b847e]">
+            <p className="mt-2 text-sm leading-6 text-[#5f6c63]">
               {t("Sign in to see your sales and dues.")}
             </p>
           </div>
           {configured ? (
             <form onSubmit={handleSignIn} className="mt-8 space-y-4">
-              <label className="block text-sm font-medium text-[#354139]">
+              <label className="block text-sm font-medium text-[#37463a]">
                 {t("Email address")}
                 <input
                   className={inputClass}
@@ -1171,7 +1263,7 @@ export default function Home() {
                   placeholder={t("Email")}
                 />
               </label>
-              <label className="block text-sm font-medium text-[#354139]">
+              <label className="block text-sm font-medium text-[#37463a]">
                 {t("Password")}
                 <input
                   className={inputClass}
@@ -1193,7 +1285,7 @@ export default function Home() {
           ) : (
             <div className="mt-8">
               <ErrorNotice>{t(authError)}</ErrorNotice>
-              <p className="mt-4 text-sm leading-6 text-[#7b847e]">
+              <p className="mt-4 text-sm leading-6 text-[#5f6c63]">
                 Copy{" "}
                 <code className="rounded bg-[#f3f4f1] px-1.5 py-1">
                   .env.local.example
@@ -1212,7 +1304,7 @@ export default function Home() {
           <div className="mt-8">
             <LanguageSwitch language={language} />
           </div>
-          <p className="mt-6 flex items-center gap-1.5 text-xs text-[#909890]">
+          <p className="mt-6 flex items-center gap-1.5 text-xs text-[#5f6c63]">
             <span className="h-1.5 w-1.5 rounded-full bg-[#6da57a]" />
             {t("Your data is private and safe")}
           </p>
@@ -1239,7 +1331,7 @@ export default function Home() {
       >
         <BrandMark />
         <div className="mt-10">
-          <p className="mb-3 px-3 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#a0a79f]">
+          <p className="mb-3 px-3 text-xs font-semibold uppercase tracking-[0.2em] text-[#5f6c63]">
             {t("Workspace")}
           </p>
           {NAV_ITEMS.map(({ tab, label, icon: Icon }) => (
@@ -1251,7 +1343,7 @@ export default function Home() {
               className={`mt-1 flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm transition lg:py-2.5 ${
                 activeTab === tab
                   ? "bg-[#eef4ee] font-semibold text-[#285d42]"
-                  : "font-medium text-[#717b74] hover:bg-[#f7f8f5] hover:text-[#25372c]"
+                  : "font-medium text-[#5f6c63] hover:bg-[#f7f8f5] hover:text-[#25372c]"
               }`}
             >
               <Icon size={18} strokeWidth={1.8} />
@@ -1266,18 +1358,19 @@ export default function Home() {
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-[#598365] shadow-sm">
               <CircleHelp size={18} />
             </div>
-            <p className="mt-3 text-sm font-semibold text-[#2d3c32]">{t("Tip")}</p>
-            <p className="mt-1 text-xs leading-5 text-[#818b83]">
+            <p className="mt-3 text-sm font-semibold text-[#25372c]">{t("Tip")}</p>
+            <p className="mt-1 text-xs leading-5 text-[#5f6c63]">
               {t("Save every sale and payment the same day.")}
             </p>
           </div>
+          <InstallButton prompt={installPrompt} onDone={() => setInstallPrompt(null)} />
           <button
             type="button"
             onClick={() => {
               setMobileMenu(false);
               openModal("shop-settings");
             }}
-            className="mt-4 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#717b74] hover:bg-[#f7f8f5] hover:text-[#25372c]"
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#5f6c63] hover:bg-[#f7f8f5] hover:text-[#25372c]"
           >
             <Settings size={17} />
             {t("Shop settings")}
@@ -1285,12 +1378,12 @@ export default function Home() {
           <button
             type="button"
             onClick={handleSignOut}
-            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#7b847e] hover:bg-[#f7f8f5] hover:text-[#25372c]"
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#5f6c63] hover:bg-[#f7f8f5] hover:text-[#25372c]"
           >
             <LogOut size={17} />
             {t("Sign out")}
           </button>
-          <p className="mt-3 px-3 text-xs text-[#a0a79f]">Karumbu Ledger · v1.0</p>
+          <p className="mt-3 px-3 text-xs text-[#5f6c63]">Karumbu Ledger · v1.0</p>
         </div>
       </aside>
 
@@ -1301,16 +1394,16 @@ export default function Home() {
               <button
                 type="button"
                 aria-label={t("Open navigation")}
-                className="-ml-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#56645a] hover:bg-white active:bg-white lg:hidden"
+                className="-ml-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#47574b] hover:bg-white active:bg-white lg:hidden"
                 onClick={() => setMobileMenu(true)}
               >
                 <Menu size={21} />
               </button>
               <div className="min-w-0">
-                <h1 className="truncate text-[17px] font-bold tracking-[-0.02em] text-[#1f2f25] sm:text-xl">
+                <h1 className="truncate text-[17px] font-bold tracking-[-0.02em] text-[#25372c] sm:text-xl">
                   கரும்பு சர்க்கரை
                 </h1>
-                <p className="hidden text-xs text-[#828b84] sm:block">
+                <p className="hidden text-xs text-[#5f6c63] sm:block">
                   {t("Sales, dues & stock")}
                 </p>
               </div>
@@ -1333,16 +1426,22 @@ export default function Home() {
 
         <div className="mx-auto max-w-[1440px] px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] pt-4 sm:px-8 sm:pt-8 lg:px-10 lg:pb-12">
           {!activeCustomer && (activeTab === "sales" || activeTab === "stock") && (
-            <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[#e9ede6] p-1 lg:hidden">
+            <div className="relative grid grid-cols-2 rounded-2xl bg-[#e9ede6] p-1 lg:hidden">
+              <span
+                aria-hidden="true"
+                className={`absolute inset-y-1 left-1 w-[calc(50%-0.25rem)] rounded-xl bg-white shadow-sm transition-transform duration-200 ease-out motion-reduce:transition-none ${
+                  activeTab === "stock" ? "translate-x-full" : ""
+                }`}
+              />
               {(["sales", "stock"] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   aria-current={activeTab === tab ? "page" : undefined}
                   onClick={() => goToTab(tab)}
-                  className={`min-h-11 rounded-xl text-sm font-semibold transition ${
+                  className={`relative min-h-11 rounded-xl text-sm font-semibold transition ${
                     activeTab === tab
-                      ? "bg-white text-[#285d42] shadow-sm"
+                      ? "text-[#285d42]"
                       : "text-[#5f6c63]"
                   }`}
                 >
@@ -1369,7 +1468,7 @@ export default function Home() {
             <>
           {activeTab !== "overview" && (
             <h2
-              className={`text-2xl font-bold tracking-[-0.035em] text-[#1f2f25] sm:text-[32px] ${
+              className={`text-2xl font-bold tracking-[-0.035em] text-[#25372c] sm:text-[32px] ${
                 activeTab === "sales" || activeTab === "stock" ? "max-lg:sr-only" : ""
               }`}
             >
@@ -1418,7 +1517,7 @@ export default function Home() {
                   </label>
                 </div>
                 <p className="relative mt-2 text-[40px] font-bold leading-none tracking-[-0.04em] tabular-nums sm:text-5xl">
-                  {formatMetric(dailySales, dataLoading, dataStale)}
+                  {formatMetric(dailySales, homeLoading, dataStale, true)}
                 </p>
                 <div className="relative mt-5 grid grid-cols-2 gap-3">
                   <button
@@ -1431,7 +1530,7 @@ export default function Home() {
                       <ChevronRight size={14} />
                     </span>
                     <span className="mt-1 block text-lg font-bold tabular-nums">
-                      {formatMetric(dailyCollection, dataLoading, dataStale)}
+                      {formatMetric(dailyCollection, homeLoading, dataStale, true)}
                     </span>
                   </button>
                   <div className="rounded-2xl bg-white/12 px-3.5 py-3 backdrop-blur">
@@ -1439,7 +1538,7 @@ export default function Home() {
                       {monthLabel} {t("sales")}
                     </p>
                     <p className="mt-1 text-lg font-bold tabular-nums">
-                      {formatMetric(monthlySales, dataLoading, dataStale)}
+                      {formatMetric(monthlySales, homeLoading, dataStale, true)}
                     </p>
                   </div>
                 </div>
@@ -1463,13 +1562,13 @@ export default function Home() {
                   <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-red-50 text-red-600">
                     <IndianRupee size={18} />
                   </span>
-                  <p className="mt-3 text-xs font-semibold text-[#7a847d]">
+                  <p className="mt-3 text-xs font-semibold text-[#5f6c63]">
                     {t("Due to collect")}
                   </p>
                   <p className="mt-0.5 truncate text-xl font-bold tracking-[-0.03em] text-red-600 tabular-nums">
-                    {formatMetric(dashboardData?.outstanding, dataLoading, dataStale)}
+                    {formatMetric(dashboardData?.outstanding, homeLoading, dataStale, true)}
                   </p>
-                  <p className="mt-1 text-xs text-[#8a948c]">
+                  <p className="mt-1 text-xs text-[#5f6c63]">
                     {dashboardData?.dueCustomerCount != null && !dataStale
                       ? t(dashboardData.dueCustomerCount === 1 ? "{count} customer" : "{count} customers", { count: dashboardData.dueCustomerCount })
                       : "\u00a0"}
@@ -1479,13 +1578,13 @@ export default function Home() {
                   <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
                     <Wallet size={18} />
                   </span>
-                  <p className="mt-3 text-xs font-semibold text-[#7a847d]">
+                  <p className="mt-3 text-xs font-semibold text-[#5f6c63]">
                     {t("Advance with us")}
                   </p>
                   <p className="mt-0.5 truncate text-xl font-bold tracking-[-0.03em] text-sky-700 tabular-nums">
-                    {formatMetric(dashboardData?.totalAdvance, dataLoading, dataStale)}
+                    {formatMetric(dashboardData?.totalAdvance, homeLoading, dataStale, true)}
                   </p>
-                  <p className="mt-1 text-xs text-[#8a948c]">{t("Extra paid by customers")}</p>
+                  <p className="mt-1 text-xs text-[#5f6c63]">{t("Extra paid by customers")}</p>
                 </div>
               </div>
 
@@ -1496,7 +1595,7 @@ export default function Home() {
                   onManage={() => goToTab("stock")}
                 />
                 <DashboardTransactions
-                  loading={dataLoading && !dashboardData}
+                  loading={homeLoading && !dashboardData}
                   sales={dashboardData?.recentSales ?? []}
                   payments={dashboardData?.recentPayments ?? []}
                   customers={customers}
@@ -1512,11 +1611,11 @@ export default function Home() {
               <div className="relative flex-1 lg:max-w-md">
                 <Search
                   size={17}
-                  className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#959d96]"
+                  className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#5f6c63]"
                 />
                 <input
                   type="search"
-                  className="h-12 w-full rounded-2xl border border-[#e5e8e1] bg-white pl-10 pr-10 text-sm shadow-[0_1px_2px_rgba(25,45,32,0.04)] outline-none placeholder:text-[#a0a79f] focus:border-[#9ab59e] focus:ring-2 focus:ring-[#e7f0e7]"
+                  className="h-12 w-full rounded-2xl border border-[#e5e8e1] bg-white pl-10 pr-10 text-sm shadow-[0_1px_2px_rgba(25,45,32,0.04)] outline-none placeholder:text-[#7f8981] focus:border-[#9ab59e] focus:ring-2 focus:ring-[#e7f0e7]"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder={t("Search name or phone")}
@@ -1526,7 +1625,7 @@ export default function Home() {
                     type="button"
                     aria-label={t("Clear search")}
                     onClick={() => setQuery("")}
-                    className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-[#9aa49d] hover:bg-[#f0f3ee]"
+                    className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-[#5f6c63] hover:bg-[#f0f3ee]"
                   >
                     <X size={15} />
                   </button>
@@ -1566,7 +1665,7 @@ export default function Home() {
                 >
                   {label}
                   <span
-                    className={`rounded-full px-1.5 text-[11px] ${
+                    className={`rounded-full px-1.5 text-xs ${
                       statusFilter === value ? "bg-white/20" : "bg-[#f0f3ee]"
                     }`}
                   >
@@ -1584,12 +1683,12 @@ export default function Home() {
                   <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f1f5ef] text-[#5c8264]">
                     {query ? <Search size={21} /> : <Users size={21} />}
                   </div>
-                  <p className="mt-4 text-sm font-semibold text-[#354139]">
+                  <p className="mt-4 text-sm font-semibold text-[#37463a]">
                     {query || statusFilter !== "all"
                       ? t("No customers found")
                       : t("No customers yet")}
                   </p>
-                  <p className="mt-1 text-sm text-[#8a938c]">
+                  <p className="mt-1 text-sm text-[#5f6c63]">
                     {query || statusFilter !== "all"
                       ? t("Try another name or clear the filter.")
                       : t("Add your first customer to start.")}
@@ -1623,7 +1722,7 @@ export default function Home() {
                   <div className="hidden overflow-x-auto lg:block">
                     <table className="w-full min-w-[1120px] border-collapse text-left">
                       <thead className="border-b border-[#eef0eb] bg-[#fbfcfa]">
-                        <tr className="text-[11px] font-semibold uppercase tracking-[0.13em] text-[#969e97]">
+                        <tr className="text-xs font-semibold uppercase tracking-[0.13em] text-[#5f6c63]">
                           <th className="px-5 py-3">{t("Customer Name")}</th>
                           <th className="px-4 py-3">{t("Contact & Area")}</th>
                           <th className="px-4 py-3 text-right">{t("Total bills")}</th>
@@ -1661,36 +1760,36 @@ export default function Home() {
                                     {customer.name.trim().charAt(0).toUpperCase()}
                                   </span>
                                   <div>
-                                    <span className="block text-sm font-semibold text-[#29382e] transition group-hover:text-[#285d42]">
+                                    <span className="block text-sm font-semibold text-[#25372c] transition group-hover:text-[#285d42]">
                                       {customer.name}
                                     </span>
-                                    <span className="mt-0.5 flex items-center gap-1 text-xs text-[#8e9891]">
+                                    <span className="mt-0.5 flex items-center gap-1 text-xs text-[#5f6c63]">
                                       {t("Joined")} {formatDate(customer.created_at)}
                                     </span>
                                   </div>
                                 </div>
                               </td>
                               <td className="px-4 py-4">
-                                <span className="block text-sm text-[#59685d]">
+                                <span className="block text-sm text-[#47574b]">
                                   {customer.phone || (
-                                    <span className="italic text-[#a4aca6]">{t("No phone")}</span>
+                                    <span className="italic text-[#5f6c63]">{t("No phone")}</span>
                                   )}
                                 </span>
-                                <span className="mt-0.5 block max-w-[200px] truncate text-xs text-[#929a93]">
+                                <span className="mt-0.5 block max-w-[200px] truncate text-xs text-[#5f6c63]">
                                   {customer.address || t("Area not provided")}
                                 </span>
                               </td>
-                              <td className="px-4 py-4 text-right text-sm text-[#59685d]">
+                              <td className="px-4 py-4 text-right text-sm text-[#47574b]">
                                 {formatOptionalMoney(customer.total_billed)}
                               </td>
-                              <td className="px-4 py-4 text-right text-sm text-[#59685d]">
+                              <td className="px-4 py-4 text-right text-sm text-[#47574b]">
                                 {formatOptionalMoney(customer.total_paid)}
                               </td>
                               <td
                                 className={`px-4 py-4 text-right text-sm font-semibold ${
                                   hasAdvance
                                     ? "text-sky-700"
-                                    : "text-[#9aa39b]"
+                                    : "text-[#5f6c63]"
                                 }`}
                               >
                                 {hasAdvance
@@ -1702,7 +1801,7 @@ export default function Home() {
                                   hasDue
                                     ? "text-red-600"
                                     : customer.pending_balance == null
-                                      ? "text-[#8b938d]"
+                                      ? "text-[#5f6c63]"
                                       : "text-emerald-700"
                                 }`}
                               >
@@ -1722,7 +1821,7 @@ export default function Home() {
                                     {t("Paid")}
                                   </span>
                                 ) : (
-                                  <span className="inline-block rounded-full bg-[#edf0eb] px-2 py-0.5 text-xs font-medium text-[#717d74]">
+                                  <span className="inline-block rounded-full bg-[#edf0eb] px-2 py-0.5 text-xs font-medium text-[#5f6c63]">
                                     {t("No Sales")}
                                   </span>
                                 )}
@@ -1774,7 +1873,7 @@ export default function Home() {
                               <span className="block truncate text-[15px] font-semibold text-[#25372c]">
                                 {customer.name}
                               </span>
-                              <span className="mt-0.5 block truncate text-xs text-[#86918a]">
+                              <span className="mt-0.5 block truncate text-xs text-[#5f6c63]">
                                 {[customer.phone, customer.address].filter(Boolean).join(" · ") || t("No phone")}
                               </span>
                             </span>
@@ -1784,7 +1883,7 @@ export default function Home() {
                                   <span className="block text-[15px] font-bold text-red-600 tabular-nums">
                                     {formatMoney(customer.pending_balance as number)}
                                   </span>
-                                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-red-400">
+                                  <span className="block text-xs font-semibold uppercase tracking-wide text-red-600">
                                     {t("Due")}
                                   </span>
                                 </>
@@ -1793,7 +1892,7 @@ export default function Home() {
                                   <span className="block text-[15px] font-bold text-sky-700 tabular-nums">
                                     {formatMoney(customer.advance_balance as number)}
                                   </span>
-                                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-sky-500">
+                                  <span className="block text-xs font-semibold uppercase tracking-wide text-sky-700">
                                     {t("Advance")}
                                   </span>
                                 </>
@@ -1802,7 +1901,7 @@ export default function Home() {
                                   className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
                                     isSettled
                                       ? "bg-emerald-50 text-emerald-700"
-                                      : "bg-[#f0f3ee] text-[#7a857d]"
+                                      : "bg-[#f0f3ee] text-[#5f6c63]"
                                   }`}
                                 >
                                   {isSettled ? t("Paid") : t("New")}
@@ -1816,7 +1915,7 @@ export default function Home() {
                   </ul>
                 </>
               )}
-              <div className="flex items-center justify-between border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
+              <div className="flex items-center justify-between border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#5f6c63]">
                 <span>
                   {dataStale
                     ? t("{count} customers (old data, refresh to update)", { count: visibleCustomers.length })
@@ -1883,7 +1982,7 @@ export default function Home() {
                 </button>
               </div>
 
-              <p className="flex flex-wrap items-center gap-x-2 text-xs text-[#7a847d]">
+              <p className="flex flex-wrap items-center gap-x-2 text-xs text-[#5f6c63]">
                 {showAllSales
                   ? t("Showing all sales.")
                   : t("Showing sales and totals of the last {days} days.", { days: RECENT_SALES_DAYS })}
@@ -1916,7 +2015,7 @@ export default function Home() {
           )}
           </div>
 
-          <footer className="mt-8 hidden flex-col gap-2 lg:flex border-t border-[#e7eae4] pt-5 text-xs text-[#929a93] sm:flex-row sm:items-center sm:justify-between">
+          <footer className="mt-8 hidden flex-col gap-2 lg:flex border-t border-[#e7eae4] pt-5 text-xs text-[#5f6c63] sm:flex-row sm:items-center sm:justify-between">
             <span>Simple books. Strong roots.</span>
             <span className="flex items-center gap-1.5">
               <span className="h-1.5 w-1.5 rounded-full bg-[#6da57a]" />
@@ -1931,10 +2030,22 @@ export default function Home() {
           role="status"
           className="toast-in fixed inset-x-4 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md items-start gap-3 rounded-2xl bg-[#1f3a2b] px-4 py-3.5 text-sm font-medium text-white shadow-[0_16px_40px_rgba(15,30,20,0.35)] lg:bottom-6"
         >
-          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#6fcf8f] text-[#123020]">
-            <Check size={13} strokeWidth={3} />
-          </span>
-          <span className="flex-1 leading-5">{t(successMessage)}</span>
+          <svg
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            className="tick -my-0.5 h-6 w-6 shrink-0 rounded-full bg-[#6fcf8f]"
+          >
+            <path
+              d="M7 12.5l3.4 3.4L17 9"
+              pathLength={1}
+              fill="none"
+              stroke="#123020"
+              strokeWidth={2.6}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span className="flex-1 leading-5">{t(successMessage).replace(/ ✓$/, "")}</span>
           {successMessage === SALE_SAVED &&
             savedSale &&
             (savedSaleWhatsAppUrl ? (
@@ -1971,7 +2082,17 @@ export default function Home() {
         aria-label="Primary"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-[#e6e9e3] bg-white/90 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl lg:hidden"
       >
-        <div className="mx-auto grid max-w-md grid-cols-5 items-end px-2">
+        <div className="relative mx-auto grid max-w-md grid-cols-5 items-end px-2">
+          {/* One pill that slides to the open tab; hidden on a customer's page. */}
+          <span
+            aria-hidden="true"
+            className={`nav-pill absolute left-2 top-1 flex w-[calc((100%-1rem)/5)] justify-center ${
+              activeCustomer ? "opacity-0" : ""
+            }`}
+            style={{ transform: `translateX(${navColumn * 100}%)` }}
+          >
+            <span className="h-8 w-14 rounded-full bg-[#dcebdc]" />
+          </span>
           {[NAV_ITEMS[0], NAV_ITEMS[1], null, NAV_ITEMS[2], NAV_ITEMS[3]].map(
             (item) => {
               if (!item) {
@@ -1983,7 +2104,7 @@ export default function Home() {
                       onClick={() =>
                         openModal("sale", activeCustomer ?? undefined)
                       }
-                      className="-mt-6 mb-1 flex h-14 w-14 flex-col items-center justify-center rounded-2xl bg-[#285d42] text-white shadow-[0_10px_24px_rgba(40,93,66,0.38)] transition active:scale-95"
+                      className="nav-add relative -mt-6 mb-1 flex h-14 w-14 flex-col items-center justify-center rounded-2xl btn-green text-white"
                     >
                       <Plus size={24} strokeWidth={2.4} />
                     </button>
@@ -2002,13 +2123,13 @@ export default function Home() {
                   type="button"
                   onClick={() => goToTab(item.tab)}
                   aria-current={active ? "page" : undefined}
-                  className={`flex min-h-[60px] flex-col items-center justify-center gap-1 text-xs font-semibold transition active:scale-95 ${
-                    active ? "text-[#285d42]" : "text-[#8a948c]"
+                  className={`relative flex min-h-[60px] flex-col items-center justify-center gap-1 text-xs font-semibold transition active:scale-95 ${
+                    active ? "text-[#285d42]" : "text-[#5f6c63]"
                   }`}
                 >
                   <span
-                    className={`flex h-8 w-14 items-center justify-center rounded-full transition ${
-                      active ? "bg-[#e6f0e6]" : ""
+                    className={`flex h-8 w-14 items-center justify-center ${
+                      active ? "nav-pop" : ""
                     }`}
                   >
                     <Icon size={20} strokeWidth={active ? 2.2 : 1.8} />
@@ -2021,11 +2142,13 @@ export default function Home() {
         </div>
       </nav>
 
+      {question && <QuestionPopup question={question} />}
+
       {modal && (
         <Modal
           title={modalTitle(modal)}
           onClose={closeModal}
-          onDismiss={dismissModal}
+          onDismiss={() => void dismissModal()}
           onType={() => {
             formDirty.current = true;
           }}
@@ -2187,18 +2310,18 @@ export default function Home() {
                 Number(selectedSale.overpaid_amount) >
                 0 && (
                 <fieldset className="rounded-xl border border-[#e4e8e1] p-4">
-                  <legend className="px-1 text-sm font-medium text-[#48574c]">
+                  <legend className="px-1 text-sm font-medium text-[#47574b]">
                     {formatMoney(
                       Number(selectedSale.amount_paid) +
                         Number(selectedSale.overpaid_amount),
                     )}{" "}
                     {t("was received on this sale. Where is it now?")}
                   </legend>
-                  <label className="flex min-h-11 items-center gap-3 text-sm text-[#2f3f33]">
+                  <label className="flex min-h-11 items-center gap-3 text-sm text-[#25372c]">
                     <input type="radio" name="cashAction" value="refunded" required />
                     {t("Returned to the customer")}
                   </label>
-                  <label className="flex min-h-11 items-center gap-3 text-sm text-[#2f3f33]">
+                  <label className="flex min-h-11 items-center gap-3 text-sm text-[#25372c]">
                     <input type="radio" name="cashAction" value="keep" required />
                     {t("Still with us (use it for their due or as advance)")}
                   </label>
@@ -2296,7 +2419,7 @@ export default function Home() {
 
           {modal === "shop-settings" && (
             <form onSubmit={handleShopSettings} className="space-y-4">
-              <p className="rounded-2xl bg-[#f4f8f3] px-4 py-3 text-sm leading-5 text-[#4d5d52]">
+              <p className="rounded-2xl bg-[#f4f8f3] px-4 py-3 text-sm leading-5 text-[#47574b]">
                 {t("Payment QR codes send money to this UPI ID. Check it carefully.")}
               </p>
               <Field label="UPI ID" required>
@@ -2408,13 +2531,13 @@ function StockStat({
     green: "bg-[#eef4ee] text-[#52755a]",
     amber: "bg-amber-50 text-amber-700",
     red: "bg-red-50 text-red-600",
-    neutral: "bg-[#f2f4ef] text-[#6d7970]",
+    neutral: "bg-[#f2f4ef] text-[#5f6c63]",
   };
 
   return (
     <div className="rounded-2xl border border-[#e8ece5] bg-white p-4 shadow-[0_2px_8px_rgba(24,40,30,0.03)]">
       <div className="flex items-start justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#87928a]">
+        <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[#5f6c63]">
           {label}
         </span>
         <span
@@ -2426,7 +2549,7 @@ function StockStat({
       <p className="mt-2.5 text-xl font-bold tracking-[-0.03em] text-[#25372c]">
         {value}
       </p>
-      <p className="mt-1 text-xs leading-4 text-[#939c95]">{detail}</p>
+      <p className="mt-1 text-xs leading-4 text-[#5f6c63]">{detail}</p>
     </div>
   );
 }
@@ -2472,14 +2595,14 @@ function StockPage({
                 className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
                   lowStock
                     ? "bg-red-50 text-red-700"
-                    : "bg-[#e9eee8] text-[#607165]"
+                    : "bg-[#e9eee8] text-[#5f6c63]"
                 }`}
               >
                 {lowStock ? t("Stock empty") : t("In stock")}
               </span>
             )}
           </div>
-          <p className="mt-1 text-sm text-[#838c85]">
+          <p className="mt-1 text-sm text-[#5f6c63]">
             {t("What came in, what was sold, what is left.")}
           </p>
         </div>
@@ -2587,17 +2710,17 @@ function StockPage({
             >
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <p className="text-sm font-semibold text-[#29382e]">
+                  <p className="text-sm font-semibold text-[#25372c]">
                     {t(meta.label)}
                   </p>
-                  <p className="mt-0.5 text-xs text-[#8e9891]">
+                  <p className="mt-0.5 text-xs text-[#5f6c63]">
                     {lastUnitEntry
                       ? t("Last updated {date}", { date: formatDate(lastUnitEntry.added_on) })
                       : t("No stock added yet")}
                   </p>
                 </div>
                 <span
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                  className={`rounded-full px-2 py-0.5 text-xs font-bold ${
                     empty
                       ? "bg-red-50 text-red-700"
                       : "bg-emerald-50 text-emerald-800"
@@ -2615,13 +2738,13 @@ function StockPage({
                 >
                   {formatStockQty(remaining, meta.isBulk)}
                 </span>
-                <span className="pb-1 text-xs font-medium text-[#87928a]">
+                <span className="pb-1 text-xs font-medium text-[#5f6c63]">
                   {t(meta.unitLabel)} {t("left")}
                 </span>
               </div>
 
               <div className="mt-3">
-                <div className="flex items-center justify-between text-[11px] font-medium text-[#8b958d]">
+                <div className="flex items-center justify-between text-xs font-medium text-[#5f6c63]">
                   <span>{t("Sold")} {formatStockQty(sold, meta.isBulk)}</span>
                   <span>{soldPercent}{t("% of stock")}</span>
                 </div>
@@ -2641,24 +2764,24 @@ function StockPage({
 
               <div className="mt-4 grid grid-cols-2 gap-2 border-t border-[#eef0eb] pt-3 text-xs">
                 <div>
-                  <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
+                  <span className="block text-xs uppercase tracking-wider text-[#5f6c63]">
                     {t("Total stocked")}
                   </span>
-                  <span className="mt-0.5 block font-semibold text-[#405046]">
+                  <span className="mt-0.5 block font-semibold text-[#37463a]">
                     {formatStockQty(added, meta.isBulk)} {t(meta.unitLabel)}
                   </span>
                 </div>
                 <div>
-                  <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
+                  <span className="block text-xs uppercase tracking-wider text-[#5f6c63]">
                     {t("Sold")}
                   </span>
-                  <span className="mt-0.5 block font-semibold text-[#405046]">
+                  <span className="mt-0.5 block font-semibold text-[#37463a]">
                     {formatStockQty(sold, meta.isBulk)} {t(meta.unitLabel)}
                   </span>
                 </div>
               </div>
 
-              <p className="mt-3 rounded-lg bg-[#f7faf5] px-2.5 py-2 text-xs leading-4 text-[#6f7d72]">
+              <p className="mt-3 rounded-lg bg-[#f7faf5] px-2.5 py-2 text-xs leading-4 text-[#5f6c63]">
                 {lastUnitEntry
                   ? t("Last added {quantity} {unit} · {sold} sold after that", { quantity: formatStockQty(Number(lastUnitEntry.quantity), meta.isBulk), unit: t(meta.unitLabel), sold: formatStockQty(soldSince, meta.isBulk) })
                   : t("No stock added yet.")}
@@ -2671,14 +2794,14 @@ function StockPage({
       <div className="overflow-hidden rounded-2xl border border-[#e9ebe6] bg-white">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef0eb] px-5 py-4">
           <div>
-            <h3 className="text-sm font-semibold tracking-[-0.02em] text-[#29382e]">
+            <h3 className="text-sm font-semibold tracking-[-0.02em] text-[#25372c]">
               {t("Stock Update History")}
             </h3>
-            <p className="mt-0.5 text-xs text-[#8d968e]">
+            <p className="mt-0.5 text-xs text-[#5f6c63]">
               {t("Each time stock was added.")}
             </p>
           </div>
-          <span className="rounded-full bg-[#edf2eb] px-2.5 py-1 text-xs font-semibold text-[#52685a]">
+          <span className="rounded-full bg-[#edf2eb] px-2.5 py-1 text-xs font-semibold text-[#47574b]">
             {data?.entries.length ?? 0} {t("updates")}
           </span>
         </div>
@@ -2686,10 +2809,10 @@ function StockPage({
         {!data || data.entries.length === 0 ? (
           <div className="px-5 py-12 text-center">
             <PackagePlus className="mx-auto text-[#8ca18d]" size={24} />
-            <p className="mt-2 text-sm font-semibold text-[#405046]">
+            <p className="mt-2 text-sm font-semibold text-[#37463a]">
               {t("No stock updates yet")}
             </p>
-            <p className="mt-1 text-xs text-[#8a938c]">
+            <p className="mt-1 text-xs text-[#5f6c63]">
               {t("Add your first stock entry to start tracking packets in hand.")}
             </p>
             <button
@@ -2712,22 +2835,22 @@ function StockPage({
                 <li key={entry.id} className="flex items-start justify-between gap-3 px-4 py-3.5">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="rounded-full bg-[#eef2eb] px-2 py-0.5 text-xs font-semibold text-[#5f6f64]">
+                      <span className="rounded-full bg-[#eef2eb] px-2 py-0.5 text-xs font-semibold text-[#5f6c63]">
                         {t(meta.shortLabel)}
                       </span>
-                      <span className="text-xs font-medium text-[#657368]">
+                      <span className="text-xs font-medium text-[#5f6c63]">
                         {formatDate(entry.added_on)}
                       </span>
                     </div>
                     {entry.note && (
-                      <p className="mt-1 truncate text-xs text-[#7c877f]">{entry.note}</p>
+                      <p className="mt-1 truncate text-xs text-[#5f6c63]">{entry.note}</p>
                     )}
                   </div>
                   <div className="shrink-0 text-right">
-                    <p className="text-sm font-bold text-[#2f3f33]">
+                    <p className="text-sm font-bold text-[#25372c]">
                       +{formatStockQty(Number(entry.quantity), meta.isBulk)} {t(meta.unitLabel)}
                     </p>
-                    <p className="mt-0.5 text-xs text-[#59685d]">
+                    <p className="mt-0.5 text-xs text-[#47574b]">
                       {formatStockQty(soldSince, meta.isBulk)} {t(meta.unitLabel)} {t("sold since")}
                     </p>
                     <DeleteButton
@@ -2741,7 +2864,7 @@ function StockPage({
           </ul>
           <div className="hidden overflow-x-auto md:block">
             <table className="w-full min-w-[680px] text-left text-xs">
-              <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
+              <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-xs font-semibold uppercase tracking-[0.1em] text-[#5f6c63]">
                 <tr>
                   <th className="px-5 py-2.5">{t("Date")}</th>
                   <th className="px-4 py-2.5">{t("Packet size")}</th>
@@ -2757,26 +2880,26 @@ function StockPage({
                   const soldSince = data.soldSinceByEntry[entry.id] ?? 0;
                   return (
                     <tr key={entry.id} className="hover:bg-[#fafbf9]">
-                      <td className="whitespace-nowrap px-5 py-3 font-medium text-[#657368]">
+                      <td className="whitespace-nowrap px-5 py-3 font-medium text-[#5f6c63]">
                         {formatDate(entry.added_on)}
                       </td>
                       <td className="px-4 py-3">
-                        <span className="rounded-full bg-[#eef2eb] px-2 py-0.5 text-[11px] font-semibold text-[#5f6f64]">
+                        <span className="rounded-full bg-[#eef2eb] px-2 py-0.5 text-xs font-semibold text-[#5f6c63]">
                           {t(meta.shortLabel)}
                         </span>
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right font-semibold text-[#2f3f33]">
+                      <td className="whitespace-nowrap px-4 py-3 text-right font-semibold text-[#25372c]">
                         +{formatStockQty(Number(entry.quantity), meta.isBulk)}{" "}
                         {t(meta.unitLabel)}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right text-[#59685d]">
+                      <td className="whitespace-nowrap px-4 py-3 text-right text-[#47574b]">
                         {formatStockQty(soldSince, meta.isBulk)}{" "}
                         {t(meta.unitLabel)}
                       </td>
-                      <td className="max-w-[220px] truncate px-4 py-3 text-[#7c877f]">
+                      <td className="max-w-[220px] truncate px-4 py-3 text-[#5f6c63]">
                         {entry.note || "—"}
                       </td>
-                      <td className="whitespace-nowrap px-5 py-3 text-right text-xs text-[#98a19a]">
+                      <td className="whitespace-nowrap px-5 py-3 text-right text-xs text-[#5f6c63]">
                         {new Intl.DateTimeFormat(dateLocale(), {
                           day: "2-digit",
                           month: "short",
@@ -2796,7 +2919,7 @@ function StockPage({
           </div>
           </>
         )}
-        <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs leading-5 text-[#8d968e]">
+        <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs leading-5 text-[#5f6c63]">
           {t("Stock left = stock added − sold.")}
         </div>
       </div>
@@ -2934,7 +3057,7 @@ function CustomerProfilePage({
 
   const opening = customer.opening_balance ?? 0;
   const actionClass =
-    "flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#e6eae3] bg-white py-3 text-xs font-semibold text-[#3f4f44] shadow-[0_1px_2px_rgba(25,45,32,0.04)] transition active:scale-95 disabled:opacity-40";
+    "flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-[#e6eae3] bg-white py-3 text-xs font-semibold text-[#37463a] shadow-[0_1px_2px_rgba(25,45,32,0.04)] transition active:scale-95 disabled:opacity-40";
 
   return (
     <div>
@@ -2955,10 +3078,10 @@ function CustomerProfilePage({
             tone={hasDue ? "due" : hasAdvance ? "advance" : "clear"}
           />
           <div className="min-w-0 flex-1">
-            <h2 className="truncate text-xl font-bold tracking-[-0.03em] text-[#1f2f25] sm:text-2xl">
+            <h2 className="truncate text-xl font-bold tracking-[-0.03em] text-[#25372c] sm:text-2xl">
               {customer.name}
             </h2>
-            <p className="mt-0.5 truncate text-sm text-[#7d887f]">
+            <p className="mt-0.5 truncate text-sm text-[#5f6c63]">
               {[customer.phone, customer.address].filter(Boolean).join(" · ") ||
                 t("No phone or area saved")}
             </p>
@@ -3007,7 +3130,7 @@ function CustomerProfilePage({
             )}
           </p>
           {hasAdvance && (
-            <p className="mt-1.5 text-xs text-[#4f86a6]">
+            <p className="mt-1.5 text-xs text-[#2f6f95]">
               {t("Used automatically on the next sale")}
             </p>
           )}
@@ -3026,24 +3149,24 @@ function CustomerProfilePage({
 
         <dl className="grid grid-cols-3 divide-x divide-[#eef0eb] px-1 py-4 text-center sm:px-3">
           <div className="px-2">
-            <dt className="text-xs text-[#8a948c]">{t("Total bills")}</dt>
-            <dd className="mt-0.5 truncate text-[15px] font-bold text-[#2a392f] tabular-nums">
+            <dt className="text-xs text-[#5f6c63]">{t("Total bills")}</dt>
+            <dd className="mt-0.5 truncate text-[15px] font-bold text-[#25372c] tabular-nums">
               {formatOptionalMoney(customer.total_billed)}
             </dd>
           </div>
           <div className="px-2">
-            <dt className="text-xs text-[#8a948c]">{t("Total paid")}</dt>
+            <dt className="text-xs text-[#5f6c63]">{t("Total paid")}</dt>
             <dd className="mt-0.5 truncate text-[15px] font-bold text-[#285d42] tabular-nums">
               {formatOptionalMoney(customer.total_paid)}
             </dd>
           </div>
           <div className="px-2">
-            <dt className="text-xs text-[#8a948c]">
+            <dt className="text-xs text-[#5f6c63]">
               {opening > 0 ? t("Old balance") : t("Last paid")}
             </dt>
             <dd
               className={`mt-0.5 truncate text-[15px] font-bold tabular-nums ${
-                opening > 0 ? "text-[#8b6139]" : "text-[#2a392f]"
+                opening > 0 ? "text-[#8b6139]" : "text-[#25372c]"
               }`}
             >
               {opening > 0
@@ -3059,7 +3182,7 @@ function CustomerProfilePage({
       <div className="mt-3 grid grid-cols-4 gap-2">
         <button
           type="button"
-          className={`${actionClass} !border-[#285d42] !bg-[#285d42] !text-white`}
+          className={`${actionClass} btn-green !border-[#285d42] !text-white`}
           onClick={onNewSale}
         >
           <Plus size={20} />
@@ -3116,10 +3239,10 @@ function CustomerProfilePage({
 
       <section className="mt-4 overflow-hidden rounded-[22px] border border-[#e9ebe6] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
         <div className="flex items-center justify-between gap-2 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
-          <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
+          <h3 className="text-base font-semibold tracking-[-0.02em] text-[#25372c]">
             {t("History")}
           </h3>
-          <span className="text-xs text-[#8d968e]">
+          <span className="text-xs text-[#5f6c63]">
             {t("{count} sales · {payments} payments", { count: salesCount, payments: paymentCount })}
           </span>
         </div>
@@ -3129,10 +3252,10 @@ function CustomerProfilePage({
         ) : history.length === 0 ? (
           <div className="px-5 py-12 text-center">
             <ShoppingBag className="mx-auto text-[#8ca18d]" size={24} />
-            <p className="mt-2 text-sm font-semibold text-[#405046]">
+            <p className="mt-2 text-sm font-semibold text-[#37463a]">
               {t("Nothing here yet")}
             </p>
-            <p className="mt-1 text-xs text-[#8a938c]">
+            <p className="mt-1 text-xs text-[#5f6c63]">
               {t("Sales and payments will show here.")}
             </p>
           </div>
@@ -3140,7 +3263,7 @@ function CustomerProfilePage({
           <>
             <div className="hidden overflow-x-auto md:block">
               <table className="w-full min-w-[640px] text-left text-xs">
-                <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
+                <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-xs font-semibold uppercase tracking-[0.1em] text-[#5f6c63]">
                   <tr>
                     <th className="px-5 py-2.5">{t("Date")}</th>
                     <th className="px-4 py-2.5">{t("Type & Description")}</th>
@@ -3155,13 +3278,13 @@ function CustomerProfilePage({
                       key={`${entry.kind}-${entry.id}`}
                       className="hover:bg-[#fafbf9]"
                     >
-                      <td className="whitespace-nowrap px-5 py-3 font-medium text-[#657368]">
+                      <td className="whitespace-nowrap px-5 py-3 font-medium text-[#5f6c63]">
                         {formatDate(entry.date)}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-2">
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${
+                            className={`rounded-full px-2 py-0.5 text-xs font-bold uppercase tracking-wide ${
                               entry.kind === "sale"
                                 ? "bg-amber-50 text-amber-700"
                                 : "bg-emerald-50 text-emerald-700"
@@ -3173,19 +3296,19 @@ function CustomerProfilePage({
                                 ? t("Opening")
                                 : t("Payment")}
                           </span>
-                          <span className="font-semibold text-[#2f3f33]">
+                          <span className="font-semibold text-[#25372c]">
                             {entry.description}
                           </span>
                         </div>
                         {entry.kind === "sale" && (
-                          <span className="mt-0.5 block text-[11px] text-[#88948a]">
+                          <span className="mt-0.5 block text-xs text-[#5f6c63]">
                             {entry.sale_unit === "bulk"
                               ? `${entry.sale_quantity} kg @ ${formatMoney(entry.rate_per_unit)}`
                               : `${entry.sale_quantity} × ${entry.sale_unit} @ ${formatMoney(entry.rate_per_unit)}`}
                           </span>
                         )}
                         {entry.kind === "sale" && ledgerAdvanceNote(entry) && (
-                          <span className="mt-0.5 block text-[11px] font-medium text-sky-700">
+                          <span className="mt-0.5 block text-xs font-medium text-sky-700">
                             {ledgerAdvanceNote(entry)}
                           </span>
                         )}
@@ -3196,7 +3319,7 @@ function CustomerProfilePage({
                           />
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right text-[#4d5c50]">
+                      <td className="whitespace-nowrap px-4 py-3 text-right text-[#47574b]">
                         {entry.debit ? formatMoney(entry.debit) : "—"}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right font-medium text-[#285d42]">
@@ -3208,7 +3331,7 @@ function CustomerProfilePage({
                             ? "text-red-600"
                             : running < 0
                               ? "text-sky-700"
-                              : "text-[#48564c]"
+                              : "text-[#47574b]"
                         }`}
                       >
                         {formatSignedBalance(running)}
@@ -3217,7 +3340,7 @@ function CustomerProfilePage({
                   ))}
                 </tbody>
                 <tfoot className="border-t border-[#e5e9e2] bg-[#f8faf7]">
-                  <tr className="text-xs font-semibold text-[#405046]">
+                  <tr className="text-xs font-semibold text-[#37463a]">
                     <td className="px-5 py-3" colSpan={2}>
                       {t("Totals")}
                     </td>
@@ -3241,7 +3364,7 @@ function CustomerProfilePage({
                   </tr>
                   <tr className="border-t border-[#e5e9e2] text-xs">
                     <td
-                      className="px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#7b887e]"
+                      className="px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#5f6c63]"
                       colSpan={4}
                     >
                       {t("Balance now")}
@@ -3287,7 +3410,7 @@ function CustomerProfilePage({
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-start justify-between gap-2">
-                        <p className="truncate text-sm font-semibold text-[#2f3f33]">
+                        <p className="truncate text-sm font-semibold text-[#25372c]">
                           {isSale
                             ? entry.sale_unit === "bulk"
                               ? t("{count} kg sugar", { count: entry.sale_quantity })
@@ -3298,7 +3421,7 @@ function CustomerProfilePage({
                         </p>
                         <p
                           className={`shrink-0 text-sm font-bold tabular-nums ${
-                            isSale || isOpening ? "text-[#2f3f33]" : "text-[#285d42]"
+                            isSale || isOpening ? "text-[#25372c]" : "text-[#285d42]"
                           }`}
                         >
                           {isSale || isOpening
@@ -3307,7 +3430,7 @@ function CustomerProfilePage({
                         </p>
                       </div>
                       <div className="mt-0.5 flex items-start justify-between gap-2 text-xs">
-                        <span className="min-w-0 text-[#88948a]">
+                        <span className="min-w-0 text-[#5f6c63]">
                           {formatShortDate(entry.date)}
                           {isSale && entry.credit > 0 && (
                             <span className="text-[#285d42]">
@@ -3327,10 +3450,10 @@ function CustomerProfilePage({
                         <span
                           className={`shrink-0 font-semibold ${
                             running > 0
-                              ? "text-red-500"
+                              ? "text-red-600"
                               : running < 0
                                 ? "text-sky-600"
-                                : "text-[#98a19a]"
+                                : "text-[#5f6c63]"
                           }`}
                         >
                           {formatSignedBalance(running)}
@@ -3349,13 +3472,13 @@ function CustomerProfilePage({
 }
 
 const inputClass =
-  "mt-1.5 h-11 w-full rounded-xl border border-[#e4e8e1] bg-white px-3.5 text-sm text-[#25372c] outline-none placeholder:text-[#a0a79f] focus:border-[#8eae94] focus:ring-2 focus:ring-[#e7f0e7]";
+  "mt-1.5 h-11 w-full rounded-xl border border-[#e4e8e1] bg-white px-3.5 text-sm text-[#25372c] outline-none placeholder:text-[#7f8981] focus:border-[#8eae94] focus:ring-2 focus:ring-[#e7f0e7]";
 
 const primaryButton =
-  "inline-flex h-11 sm:h-10 active:scale-[0.98] items-center justify-center gap-2 rounded-xl bg-[#285d42] px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-[#214d37] disabled:cursor-not-allowed disabled:opacity-65";
+  "inline-flex btn-green h-11 sm:h-10 items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-65";
 
 const secondaryButton =
-  "inline-flex h-11 sm:h-10 active:scale-[0.98] items-center justify-center gap-2 rounded-xl border border-[#e2e6df] bg-white px-3.5 text-sm font-semibold text-[#47574b] transition hover:bg-[#f9faf7] disabled:cursor-not-allowed disabled:opacity-65";
+  "inline-flex btn-soft h-11 sm:h-10 items-center justify-center gap-2 rounded-xl border border-[#e2e6df] bg-white px-3.5 text-sm font-semibold text-[#47574b] transition hover:bg-[#f9faf7] disabled:cursor-not-allowed disabled:opacity-65";
 
 function CustomerAvatar({
   name,
@@ -3422,7 +3545,7 @@ function LanguageSwitch({ language }: { language: Language }) {
           aria-pressed={language === value}
           onClick={() => setLanguage(value)}
           className={`min-h-10 rounded-lg text-sm font-semibold ${
-            language === value ? "bg-[#285d42] text-white" : "text-[#6c796f]"
+            language === value ? "bg-[#285d42] text-white" : "text-[#5f6c63]"
           }`}
         >
           {label}
@@ -3472,7 +3595,7 @@ function IconAction({
       className={`flex h-10 w-10 items-center justify-center rounded-full border transition active:scale-95 ${
         tone === "danger"
           ? "border-[#f3dcd6] bg-[#fff8f6] text-[#b25543]"
-          : "border-[#e6eae4] bg-white text-[#5b695f]"
+          : "border-[#e6eae4] bg-white text-[#47574b]"
       }`}
     >
       {children}
@@ -3481,7 +3604,7 @@ function IconAction({
 }
 
 const menuItemClass =
-  "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium text-[#3f4f44] transition hover:bg-[#f4f8f2] focus:bg-[#f4f8f2] focus:outline-none disabled:cursor-not-allowed disabled:text-[#a5ada7] disabled:hover:bg-transparent";
+  "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium text-[#37463a] transition hover:bg-[#f4f8f2] focus:bg-[#f4f8f2] focus:outline-none disabled:cursor-not-allowed disabled:text-[#5f6c63] disabled:hover:bg-transparent";
 
 function CustomerActionsMenu({
   customer,
@@ -3607,7 +3730,7 @@ function CustomerActionsMenu({
         className={`inline-flex shrink-0 items-center justify-center rounded-lg transition ${
           open
             ? "bg-[#e7efe6] text-[#285d42]"
-            : "text-[#6c7870] hover:bg-[#edf2eb] hover:text-[#285d42]"
+            : "text-[#5f6c63] hover:bg-[#edf2eb] hover:text-[#285d42]"
         } ${triggerClassName || "h-8 w-8"}`}
       >
         <MoreVertical size={17} />
@@ -3637,7 +3760,7 @@ function CustomerActionsMenu({
               onDetails();
             }}
           >
-            <Eye size={15} className="text-[#7a8780]" />
+            <Eye size={15} className="text-[#5f6c63]" />
             {t("Details")}
           </button>
 
@@ -3656,7 +3779,7 @@ function CustomerActionsMenu({
               onReceive();
             }}
           >
-            <Banknote size={15} className="text-[#7a8780]" />
+            <Banknote size={15} className="text-[#5f6c63]" />
             {t("Receive / Advance")}
             {hasDue && (
               <span className="ml-auto text-xs font-semibold text-red-600">
@@ -3679,7 +3802,7 @@ function CustomerActionsMenu({
               onLedger();
             }}
           >
-            <BookOpen size={15} className="text-[#7a8780]" />
+            <BookOpen size={15} className="text-[#5f6c63]" />
             {t("Ledger")}
           </button>
 
@@ -3692,7 +3815,7 @@ function CustomerActionsMenu({
               className={menuItemClass}
               onClick={() => close()}
             >
-              <MessageCircle size={15} className="text-emerald-600" />
+              <MessageCircle size={15} className="text-emerald-700" />
               WhatsApp
             </a>
           ) : (
@@ -3707,7 +3830,7 @@ function CustomerActionsMenu({
               }
               className={menuItemClass}
             >
-              <MessageCircle size={15} className="text-[#7a8780]" />
+              <MessageCircle size={15} className="text-[#5f6c63]" />
               WhatsApp
             </button>
           )}
@@ -3723,7 +3846,7 @@ function CustomerActionsMenu({
               onEdit();
             }}
           >
-            <Edit size={15} className="text-[#7a8780]" />
+            <Edit size={15} className="text-[#5f6c63]" />
             {t("Edit customer")}
           </button>
         </div>
@@ -3761,12 +3884,12 @@ function StockAlerts({
       <div className="flex items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
+            <h3 className="text-base font-semibold tracking-[-0.02em] text-[#25372c]">
               {t("Stock")}
             </h3>
             {tracking && (
               <span
-                className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
                   alerts.length
                     ? "bg-red-50 text-red-700"
                     : "bg-emerald-50 text-emerald-800"
@@ -3789,10 +3912,10 @@ function StockAlerts({
         <SkeletonRows label={t("Checking stock…")} rows={2} />
       ) : !tracking ? (
         <div className="mt-4 flex-1 rounded-xl border border-dashed border-[#e2e6df] bg-[#fafbf9] px-4 py-6 text-center">
-          <p className="text-sm font-semibold text-[#405046]">
+          <p className="text-sm font-semibold text-[#37463a]">
             {t("Stock tracking is not set up")}
           </p>
-          <p className="mt-1 text-xs leading-5 text-[#8a938c]">
+          <p className="mt-1 text-xs leading-5 text-[#5f6c63]">
             {t("Add your first stock entry to see alerts here.")}
           </p>
         </div>
@@ -3803,7 +3926,7 @@ function StockAlerts({
             <p className="text-sm font-semibold text-[#356347]">
               {t("Stock is fine")}
             </p>
-            <p className="mt-0.5 text-xs text-[#6f8674]">
+            <p className="mt-0.5 text-xs text-[#5f6c63]">
               {t("Nothing is running low.")}
             </p>
           </div>
@@ -3823,15 +3946,15 @@ function StockAlerts({
                 }`}
               >
                 <div className="min-w-0">
-                  <span className="block text-xs font-semibold text-[#3d4c40]">
+                  <span className="block text-xs font-semibold text-[#37463a]">
                     {t(meta.label)}
                   </span>
-                  <span className="mt-0.5 block text-xs text-[#8b958d]">
+                  <span className="mt-0.5 block text-xs text-[#5f6c63]">
                     {t("Only {quantity} {unit} left", { quantity: formatStockQty(remaining, meta.isBulk), unit: t(meta.unitLabel) })}
                   </span>
                 </div>
                 <span
-                  className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-bold ${
                     empty
                       ? "bg-red-100 text-red-700"
                       : "bg-amber-100 text-amber-800"
@@ -3848,7 +3971,7 @@ function StockAlerts({
       <button
         type="button"
         onClick={onManage}
-        className="mt-3 inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#e2e7e0] bg-white px-3 text-xs font-semibold text-[#445248] transition active:scale-[0.98]"
+        className="mt-3 inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#e2e7e0] bg-white px-3 text-xs font-semibold text-[#37463a] transition active:scale-[0.98]"
       >
         {t("Open stock")}
         <ArrowUpRight size={13} />
@@ -3914,7 +4037,7 @@ function DashboardTransactions({
       <div className="flex items-center justify-between gap-3 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
         <div>
           <div className="flex items-center gap-2">
-            <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
+            <h3 className="text-base font-semibold tracking-[-0.02em] text-[#25372c]">
               {t("Recent activity")}
             </h3>
           </div>
@@ -3934,10 +4057,10 @@ function DashboardTransactions({
       ) : rows.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-5 py-10 text-center">
           <ShoppingBag className="text-[#8ca18d]" size={22} />
-          <p className="mt-2 text-sm font-semibold text-[#405046]">
+          <p className="mt-2 text-sm font-semibold text-[#37463a]">
             {t("No transactions yet")}
           </p>
-          <p className="mt-1 text-xs text-[#8a938c]">
+          <p className="mt-1 text-xs text-[#5f6c63]">
             {t("New sales and payments show here.")}
           </p>
         </div>
@@ -3963,10 +4086,10 @@ function DashboardTransactions({
                   )}
                 </span>
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-[#29382e]">
+                  <p className="truncate text-sm font-semibold text-[#25372c]">
                     {customerNames.get(row.customerId) ?? t("Customer")}
                   </p>
-                  <p className="mt-0.5 text-xs text-[#8e9891]">
+                  <p className="mt-0.5 text-xs text-[#5f6c63]">
                     {formatShortDate(row.date)} ·{" "}
                     {row.kind === "sale" ? t("Sale") : t("Payment")}
                     {row.status === "cancelled" ? ` ${t("· Cancelled")}` : ""}
@@ -3977,22 +4100,22 @@ function DashboardTransactions({
                 <p
                   className={`text-sm font-bold ${
                     row.status === "cancelled"
-                      ? "text-[#9aa39b] line-through"
+                      ? "text-[#5f6c63] line-through"
                       : row.kind === "payment"
                         ? "text-emerald-700"
-                        : "text-[#29382e]"
+                        : "text-[#25372c]"
                   }`}
                 >
                   {row.kind === "payment" ? "+" : ""}
                   {formatMoney(row.amount)}
                 </p>
                 <p
-                  className={`mt-0.5 text-[11px] ${
+                  className={`mt-0.5 text-xs ${
                     row.status === "cancelled"
-                      ? "text-[#9aa39b]"
+                      ? "text-[#5f6c63]"
                       : row.kind === "sale" && (row.balance ?? 0) > 0
                         ? "text-red-600"
-                        : "text-[#98a19a]"
+                        : "text-[#5f6c63]"
                   }`}
                 >
                   {row.status === "cancelled"
@@ -4163,7 +4286,7 @@ function SalesManagement({
 
   const firstLoad = loading && sales.length === 0;
   const summaryItems = [
-    { label: t("Total bills"), value: formatMetric(billed, firstLoad, false), tone: "text-[#29382e]" },
+    { label: t("Total bills"), value: formatMetric(billed, firstLoad, false), tone: "text-[#25372c]" },
     { label: t("Paid at sale"), value: formatMetric(collected, firstLoad, false), tone: "text-[#285d42]" },
     {
       label: t("Still due"),
@@ -4181,7 +4304,7 @@ function SalesManagement({
       <div className="grid grid-cols-2 gap-px border-b border-[#eef0eb] bg-[#eef0eb] lg:grid-cols-4">
         {summaryItems.map((item) => (
           <div key={item.label} className="bg-white px-4 py-3.5 sm:px-6">
-            <span className="block text-xs font-medium text-[#8a948c]">
+            <span className="block text-xs font-medium text-[#5f6c63]">
               {item.label}
             </span>
             <span
@@ -4197,7 +4320,7 @@ function SalesManagement({
         <div className="relative min-w-0 flex-1 sm:max-w-xs">
           <Search
             size={16}
-            className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#96a098]"
+            className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#5f6c63]"
           />
           <input
             type="search"
@@ -4239,7 +4362,7 @@ function SalesManagement({
             );
           })}
         </div>
-        <span className="hidden text-xs text-[#8d968e] sm:ml-auto sm:block">
+        <span className="hidden text-xs text-[#5f6c63] sm:ml-auto sm:block">
           {filtered.length} {t("of")} {sales.length}
         </span>
       </div>
@@ -4262,10 +4385,10 @@ function SalesManagement({
       ) : filtered.length === 0 ? (
         <div className="px-5 py-14 text-center">
           <ShoppingBag className="mx-auto text-[#8ca18d]" size={24} />
-          <p className="mt-2 text-sm font-semibold text-[#405046]">
+          <p className="mt-2 text-sm font-semibold text-[#37463a]">
             {sales.length === 0 ? t("No sales yet") : t("No sales found")}
           </p>
-          <p className="mt-1 text-xs text-[#8a938c]">
+          <p className="mt-1 text-xs text-[#5f6c63]">
             {sales.length === 0
               ? t("Tap + to record your first sale.")
               : t("Try another name or filter.")}
@@ -4276,7 +4399,7 @@ function SalesManagement({
           <div className="hidden overflow-x-auto lg:block">
             <table className="w-full min-w-[1080px] text-left">
               <thead className="border-b border-[#eef0eb] bg-[#fbfcfa]">
-                <tr className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#969e97]">
+                <tr className="text-xs font-semibold uppercase tracking-[0.12em] text-[#5f6c63]">
                   <th className="px-5 py-3">{t("Date")}</th>
                   <th className="px-4 py-3">{t("Customer")}</th>
                   <th className="px-4 py-3">{t("Sale details")}</th>
@@ -4303,14 +4426,14 @@ function SalesManagement({
                     <tr
                       key={sale.id}
                       className={`transition-colors hover:bg-[#fafbf9] ${
-                        isCancelled ? "bg-[#fbfbfb] text-[#8b948d]" : ""
+                        isCancelled ? "bg-[#fbfbfb] text-[#5f6c63]" : ""
                       }`}
                     >
                       <td className="whitespace-nowrap px-5 py-3.5">
                         <span className="block text-xs font-semibold text-[#37463a]">
                           {formatDate(sale.sale_date)}
                         </span>
-                        <span className="mt-0.5 block text-[11px] text-[#929b93]">
+                        <span className="mt-0.5 block text-xs text-[#5f6c63]">
                           {new Intl.DateTimeFormat(dateLocale(), {
                             hour: "2-digit",
                             minute: "2-digit",
@@ -4318,40 +4441,40 @@ function SalesManagement({
                         </span>
                       </td>
                       <td className="px-4 py-3.5">
-                        <span className="block text-sm font-semibold text-[#29382e]">
+                        <span className="block text-sm font-semibold text-[#25372c]">
                           {customer?.name ?? t("Customer")}
                         </span>
-                        <span className="mt-0.5 block text-xs text-[#8e9891]">
+                        <span className="mt-0.5 block text-xs text-[#5f6c63]">
                           {customer?.phone || t("No phone")}
                         </span>
                       </td>
                       <td className="px-4 py-3.5">
-                        <span className="inline-flex rounded-md bg-[#f2f5ef] px-2 py-0.5 text-xs font-semibold text-[#5d6c61]">
+                        <span className="inline-flex rounded-md bg-[#f2f5ef] px-2 py-0.5 text-xs font-semibold text-[#47574b]">
                           {saleItemsLabel(sale)}
                         </span>
-                        <span className="mt-1 block text-[11px] text-[#929b93]">
+                        <span className="mt-1 block text-xs text-[#5f6c63]">
                           @ {formatMoney(Number(sale.rate_per_unit))}
                           {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
                         </span>
                         {Number(sale.discount_amount) > 0 && (
-                          <span className="mt-0.5 block text-[11px] font-medium text-[#9a6133]">
+                          <span className="mt-0.5 block text-xs font-medium text-[#9a6133]">
                             {t("Discount")} {formatMoney(Number(sale.discount_amount))}
                           </span>
                         )}
                         {sale.notes && (
-                          <span className="mt-0.5 block max-w-[190px] truncate text-[11px] italic text-[#a0a79f]">
+                          <span className="mt-0.5 block max-w-[190px] truncate text-xs italic text-[#5f6c63]">
                             {sale.notes}
                           </span>
                         )}
                         {sale.status === "cancelled" && sale.cancel_reason && (
-                          <span className="mt-0.5 block max-w-[190px] truncate text-[11px] text-[#9a6a60]">
+                          <span className="mt-0.5 block max-w-[190px] truncate text-xs text-[#9a6a60]">
                             {t("Cancelled:")} {sale.cancel_reason}
                           </span>
                         )}
                       </td>
                       <td className="px-4 py-3.5 align-top">
                         <span
-                          className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                          className={`inline-flex rounded-full px-2 py-0.5 text-xs font-bold ${
                             sale.payment_method === "upi"
                               ? "bg-sky-50 text-sky-700"
                               : "bg-emerald-50 text-emerald-700"
@@ -4361,14 +4484,14 @@ function SalesManagement({
                         </span>
                         <div className="mt-2 space-y-1 text-xs">
                           <div className="flex items-baseline justify-between gap-3">
-                            <span className="text-[#7c877f]">{t("Paid now")}</span>
+                            <span className="text-[#5f6c63]">{t("Paid now")}</span>
                             <span className="font-semibold text-[#285d42]">
                               {formatMoney(paidNow)}
                             </span>
                           </div>
                           {creditUsed > 0 && (
                             <div className="flex items-baseline justify-between gap-3">
-                              <span className="text-[#7c877f]">
+                              <span className="text-[#5f6c63]">
                                 {t("Advance used")}
                               </span>
                               <span className="font-semibold text-sky-700">
@@ -4378,7 +4501,7 @@ function SalesManagement({
                           )}
                           {overpaid > 0 && (
                             <div className="flex items-baseline justify-between gap-3">
-                              <span className="text-[#7c877f]">
+                              <span className="text-[#5f6c63]">
                                 {t("Extra → advance")}
                               </span>
                               <span className="font-semibold text-sky-700">
@@ -4391,15 +4514,15 @@ function SalesManagement({
                       <td
                         className={`whitespace-nowrap px-4 py-3.5 text-right align-top text-sm font-semibold ${
                           isCancelled
-                            ? "text-[#9aa39b] line-through"
-                            : "text-[#3c4a3f]"
+                            ? "text-[#5f6c63] line-through"
+                            : "text-[#37463a]"
                         }`}
                       >
                         {formatMoney(total)}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5 text-right align-top">
                         {isCancelled ? (
-                          <span className="text-sm font-semibold text-[#9aa39b]">
+                          <span className="text-sm font-semibold text-[#5f6c63]">
                             —
                           </span>
                         ) : currentDue > 0 ? (
@@ -4407,7 +4530,7 @@ function SalesManagement({
                             <span className="block text-sm font-bold text-red-600">
                               {t("Due")} {formatMoney(currentDue)}
                             </span>
-                            <span className="mt-0.5 block text-[11px] text-[#b07c74]">
+                            <span className="mt-0.5 block text-xs text-[#8f4030]">
                               {t("still to pay")}
                             </span>
                           </>
@@ -4416,7 +4539,7 @@ function SalesManagement({
                             <span className="block text-sm font-bold text-emerald-700">
                               {t("Paid")}
                             </span>
-                            <span className="mt-0.5 block text-[11px] text-[#7d9483]">
+                            <span className="mt-0.5 block text-xs text-[#5f6c63]">
                               {t("paid later")}
                             </span>
                           </>
@@ -4425,7 +4548,7 @@ function SalesManagement({
                             <span className="block text-sm font-bold text-sky-700">
                               {t("Advance")} {formatMoney(overpaid)}
                             </span>
-                            <span className="mt-0.5 block text-[11px] text-[#6f98ad]">
+                            <span className="mt-0.5 block text-xs text-[#2f6f95]">
                               {t("saved for next sale")}
                             </span>
                           </>
@@ -4434,7 +4557,7 @@ function SalesManagement({
                             <span className="block text-sm font-bold text-emerald-700">
                               {t("Settled")}
                             </span>
-                            <span className="mt-0.5 block text-[11px] text-[#7d9483]">
+                            <span className="mt-0.5 block text-xs text-[#5f6c63]">
                               {t("covered by advance")}
                             </span>
                           </>
@@ -4443,7 +4566,7 @@ function SalesManagement({
                             <span className="block text-sm font-bold text-emerald-700">
                               {t("Settled")}
                             </span>
-                            <span className="mt-0.5 block text-[11px] text-[#7d9483]">
+                            <span className="mt-0.5 block text-xs text-[#5f6c63]">
                               {t("fully paid")}
                             </span>
                           </>
@@ -4451,7 +4574,7 @@ function SalesManagement({
                       </td>
                       <td className="px-4 py-3.5 text-center">
                         <span
-                          className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-bold ${status.className}`}
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-bold ${status.className}`}
                         >
                           {status.label}
                         </span>
@@ -4463,7 +4586,7 @@ function SalesManagement({
                             title={t("Print receipt")}
                             aria-label={`Print receipt for ${customer?.name ?? "sale"}`}
                             onClick={() => onReceipt(sale)}
-                            className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#627067] transition hover:bg-[#f3f6f1]"
+                            className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#5f6c63] transition hover:bg-[#f3f6f1]"
                           >
                             <Printer size={14} />
                           </button>
@@ -4474,7 +4597,7 @@ function SalesManagement({
                                 title={t("Edit sale")}
                                 aria-label={t("Edit sale")}
                                 onClick={() => onEdit(sale)}
-                                className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#627067] transition hover:bg-[#f3f6f1]"
+                                className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#5f6c63] transition hover:bg-[#f3f6f1]"
                               >
                                 <Edit size={14} />
                               </button>
@@ -4517,7 +4640,7 @@ function SalesManagement({
                       <span className="block truncate text-[15px] font-semibold text-[#25372c]">
                         {customer?.name ?? t("Customer")}
                       </span>
-                      <span className="mt-0.5 block truncate text-xs text-[#86918a]">
+                      <span className="mt-0.5 block truncate text-xs text-[#5f6c63]">
                         {saleItemsLabel(sale)} · {formatShortDate(sale.sale_date)} ·{" "}
                         {paymentMethodLabel(sale.payment_method)}
                         {discount > 0 ? ` · ${t("{amount} off", { amount: formatMoney(discount) })}` : ""}
@@ -4526,20 +4649,20 @@ function SalesManagement({
                     <span className="shrink-0 text-right">
                       <span
                         className={`block text-[15px] font-bold tabular-nums ${
-                          isCancelled ? "text-[#9aa39b] line-through" : "text-[#25372c]"
+                          isCancelled ? "text-[#5f6c63] line-through" : "text-[#25372c]"
                         }`}
                       >
                         {formatMoney(Number(sale.total_amount))}
                       </span>
                       <span
-                        className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${status.className}`}
+                        className={`mt-1 inline-block rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${status.className}`}
                       >
                         {currentDue > 0 && !isCancelled
                           ? t("{amount} due", { amount: formatMoney(currentDue) })
                           : status.label}
                       </span>
                     </span>
-                    <ChevronRight size={16} className="shrink-0 text-[#b3bbb4]" />
+                    <ChevronRight size={16} className="shrink-0 text-[#5f6c63]" />
                   </button>
                 </li>
               );
@@ -4548,7 +4671,7 @@ function SalesManagement({
         </>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#5f6c63]">
         <span>
           {t(filtered.length === 1 ? "{count} sale · newest first" : "{count} sales · newest first", { count: filtered.length })}
         </span>
@@ -4580,44 +4703,44 @@ function ReceiptView({
 
   return (
     <div className="space-y-4">
-      <div className="rounded-2xl border border-[#e4e8e1] bg-[#fdfcf8] p-5 font-mono text-xs leading-5 text-[#3c463d]">
+      <div className="rounded-2xl border border-[#e4e8e1] bg-[#fdfcf8] p-5 font-mono text-xs leading-5 text-[#37463a]">
         <div className="text-center">
-          <p className="text-sm font-bold tracking-[0.2em] text-[#29382e]">
+          <p className="text-sm font-bold tracking-[0.2em] text-[#25372c]">
             KARUMBU SAKKARAI
           </p>
-          <p className="text-[11px] uppercase tracking-[0.14em] text-[#7d877f]">
+          <p className="text-xs uppercase tracking-[0.14em] text-[#5f6c63]">
             {t("Cane sugar ledger")}
           </p>
-          <p className="mt-1 text-[11px] text-[#8d968e]">
+          <p className="mt-1 text-xs text-[#5f6c63]">
             {t("Receipt #")}{sale.id.slice(0, 8).toUpperCase()}
           </p>
         </div>
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">{t("Date")}</span>
+          <span className="text-[#5f6c63]">{t("Date")}</span>
           <span className="font-semibold">{formatDate(sale.sale_date)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">{t("Customer")}</span>
+          <span className="text-[#5f6c63]">{t("Customer")}</span>
           <span className="text-right font-semibold">
             {customer?.name ?? t("Customer")}
           </span>
         </div>
         {customer?.phone && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">{t("Phone")}</span>
+            <span className="text-[#5f6c63]">{t("Phone")}</span>
             <span>{customer.phone}</span>
           </div>
         )}
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">{t("Items")}</span>
+          <span className="text-[#5f6c63]">{t("Items")}</span>
           <span className="text-right font-semibold">
             {saleItemsLabel(sale)}
           </span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">{t("Rate")}</span>
+          <span className="text-[#5f6c63]">{t("Rate")}</span>
           <span>
             {formatMoney(Number(sale.rate_per_unit))}
             {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
@@ -4626,29 +4749,29 @@ function ReceiptView({
         {discount > 0 && (
           <>
             <div className="flex justify-between gap-4">
-              <span className="text-[#7d877f]">{t("Amount")}</span>
+              <span className="text-[#5f6c63]">{t("Amount")}</span>
               <span>{formatMoney(gross)}</span>
             </div>
             <div className="flex justify-between gap-4">
-              <span className="text-[#7d877f]">{t("Discount")}</span>
+              <span className="text-[#5f6c63]">{t("Discount")}</span>
               <span>- {formatMoney(discount)}</span>
             </div>
           </>
         )}
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
-        <div className="flex justify-between gap-4 text-sm font-bold text-[#29382e]">
+        <div className="flex justify-between gap-4 text-sm font-bold text-[#25372c]">
           <span>{t("Bill total")}</span>
           <span>{formatMoney(total)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">{t("Paid")}</span>
+          <span className="text-[#5f6c63]">{t("Paid")}</span>
           <span className="font-semibold text-[#285d42]">
             {formatMoney(paid)}
           </span>
         </div>
         {creditUsed > 0 && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">{t("Advance used")}</span>
+            <span className="text-[#5f6c63]">{t("Advance used")}</span>
             <span className="font-semibold text-sky-700">
               {formatMoney(creditUsed)}
             </span>
@@ -4656,7 +4779,7 @@ function ReceiptView({
         )}
         {overpaid > 0 && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">{t("Extra (kept as advance)")}</span>
+            <span className="text-[#5f6c63]">{t("Extra (kept as advance)")}</span>
             <span className="font-semibold text-[#285d42]">
               {formatMoney(overpaid)}
             </span>
@@ -4669,7 +4792,7 @@ function ReceiptView({
           </span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">{t("Paid by")}</span>
+          <span className="text-[#5f6c63]">{t("Paid by")}</span>
           <span className="font-semibold">
             {paymentMethodLabel(sale.payment_method)}
           </span>
@@ -4680,16 +4803,16 @@ function ReceiptView({
           </p>
         )}
         {sale.notes && (
-          <p className="mt-3 border-t border-dashed border-[#cfd6cc] pt-2 text-[11px] text-[#7d877f]">
+          <p className="mt-3 border-t border-dashed border-[#cfd6cc] pt-2 text-xs text-[#5f6c63]">
             {t("Note:")} {sale.notes}
           </p>
         )}
         {sale.status === "cancelled" && sale.cancel_reason && (
-          <p className="mt-1 text-[11px] text-[#9a6a60]">
+          <p className="mt-1 text-xs text-[#9a6a60]">
             {t("Cancelled:")} {sale.cancel_reason}
           </p>
         )}
-        <p className="mt-4 text-center text-[11px] text-[#8d968e]">
+        <p className="mt-4 text-center text-xs text-[#5f6c63]">
           {t("Thank you!")}
         </p>
       </div>
@@ -4704,7 +4827,7 @@ function ReceiptView({
           {t("Send bill on WhatsApp")}
         </a>
       ) : (
-        <p className="rounded-xl bg-[#f6f8f4] px-4 py-3 text-center text-xs text-[#7a857d]">
+        <p className="rounded-xl bg-[#f6f8f4] px-4 py-3 text-center text-xs text-[#5f6c63]">
           {t("Add a phone number to this customer to send the bill on WhatsApp.")}
         </p>
       )}
@@ -4857,6 +4980,105 @@ function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
 }
 
 
+function QuestionPopup({ question }: { question: Question }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    ref.current?.showModal();
+  }, []);
+
+  return (
+    <dialog
+      ref={ref}
+      role="alertdialog"
+      aria-labelledby="question-title"
+      aria-describedby="question-detail"
+      onCancel={(event) => {
+        event.preventDefault();
+        question.answer(false);
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) question.answer(false);
+      }}
+      className="question-popup m-auto w-[calc(100%-2.5rem)] max-w-[340px] rounded-[26px] bg-white p-0 text-center shadow-[0_25px_80px_rgba(17,35,23,0.3)]"
+    >
+      <div className="px-5 pb-5 pt-6">
+        <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#fdeeea] text-[#b4412f]">
+          <CircleAlert size={26} />
+        </span>
+        <h2
+          id="question-title"
+          className="mt-4 break-words text-lg font-bold tracking-[-0.02em] text-[#25372c]"
+        >
+          {question.title}
+        </h2>
+        <p id="question-detail" className="mt-1.5 text-sm leading-6 text-[#5f6c63]">
+          {question.detail}
+        </p>
+        <div className="mt-5 grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            autoFocus
+            className={`${secondaryButton} !h-12`}
+            onClick={() => question.answer(false)}
+          >
+            {question.no}
+          </button>
+          <button
+            type="button"
+            className="btn-red inline-flex h-12 items-center justify-center rounded-xl px-3 text-sm font-semibold text-white"
+            onClick={() => question.answer(true)}
+          >
+            {question.yes}
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+/** Puts the app on the phone's home screen. Hidden once it runs from there. */
+function InstallButton({
+  prompt,
+  onDone,
+}: {
+  prompt: InstallPrompt | null;
+  onDone: () => void;
+}) {
+  const [showSteps, setShowSteps] = useState(false);
+  const [isIphone, setIsIphone] = useState(false);
+  useEffect(() => {
+    // iPhones have no install prompt, only the Share menu.
+    setIsIphone(
+      /iPhone|iPad|iPod/.test(navigator.userAgent) &&
+        !window.matchMedia("(display-mode: standalone)").matches,
+    );
+  }, []);
+
+  if (!prompt && !isIphone) return null;
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          if (!prompt) return setShowSteps((current) => !current);
+          // One prompt can be used once.
+          void prompt.prompt();
+          onDone();
+        }}
+        className="mt-3 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold text-[#285d42] hover:bg-[#f7f8f5]"
+      >
+        <Download size={17} />
+        {t("Install app")}
+      </button>
+      {showSteps && (
+        <p className="px-3 pb-2 text-xs leading-5 text-[#5f6c63]">
+          {t("In Safari, tap the Share button, then “Add to Home Screen”.")}
+        </p>
+      )}
+    </>
+  );
+}
+
 function Modal({
   title,
   onClose,
@@ -4879,7 +5101,10 @@ function Modal({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onDismissRef.current();
+      if (event.key !== "Escape") return;
+      // Or the same key press also closes the question it just opened.
+      event.preventDefault();
+      onDismissRef.current();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => {
@@ -4913,7 +5138,7 @@ function Modal({
           <div>
             <h2
               id="modal-title"
-              className="mt-1 text-xl font-bold tracking-[-0.03em] text-[#1f2f25]"
+              className="mt-1 text-xl font-bold tracking-[-0.03em] text-[#25372c]"
             >
               {title}
             </h2>
@@ -4921,7 +5146,7 @@ function Modal({
           <button
             type="button"
             aria-label={t("Close dialog")}
-            className="-mr-2 flex h-11 w-11 items-center justify-center rounded-full text-[#849087] hover:bg-[#f3f5f1] active:bg-[#eaeee7]"
+            className="-mr-2 flex h-11 w-11 items-center justify-center rounded-full text-[#5f6c63] hover:bg-[#f3f5f1] active:bg-[#eaeee7]"
             onClick={onClose}
           >
             <X size={18} />
@@ -4979,14 +5204,14 @@ function Field({
   const content = (
     <>
       {label}
-      {required && <span className="ml-1 text-[#ad6a42]">*</span>}
+      {required && <span className="ml-1 text-[#9a6133]">*</span>}
       {children}
     </>
   );
   return asGroup ? (
-    <div className="block text-sm font-medium text-[#48574c]">{content}</div>
+    <div className="block text-sm font-medium text-[#47574b]">{content}</div>
   ) : (
-    <label className="block text-sm font-medium text-[#48574c]">{content}</label>
+    <label className="block text-sm font-medium text-[#47574b]">{content}</label>
   );
 }
 
@@ -5107,7 +5332,7 @@ function CustomerSelect({
         className={`${inputClass} !mt-0 flex items-center justify-between gap-2 text-left`}
       >
         <span
-          className={`min-w-0 truncate ${selected || selectedId === NEW_CUSTOMER_ID ? "font-medium" : "text-[#a0a79f]"}`}
+          className={`min-w-0 truncate ${selected || selectedId === NEW_CUSTOMER_ID ? "font-medium" : "text-[#5f6c63]"}`}
         >
           {triggerLabel}
         </span>
@@ -5115,7 +5340,7 @@ function CustomerSelect({
           {badge && <BalanceChip tone={badge.tone}>{badge.text}</BalanceChip>}
           <ChevronDown
             size={16}
-            className={`text-[#89938b] transition ${open ? "rotate-180" : ""}`}
+            className={`text-[#5f6c63] transition ${open ? "rotate-180" : ""}`}
           />
         </span>
       </button>
@@ -5124,7 +5349,7 @@ function CustomerSelect({
           <div className="relative border-b border-[#eef0eb] p-2">
             <Search
               size={16}
-              className="pointer-events-none absolute left-5 top-1/2 -translate-y-1/2 text-[#959d96]"
+              className="pointer-events-none absolute left-5 top-1/2 -translate-y-1/2 text-[#5f6c63]"
             />
             <input
               autoFocus
@@ -5142,7 +5367,7 @@ function CustomerSelect({
                 }
               }}
               placeholder={t("Search name, phone or area…")}
-              className="h-11 w-full rounded-lg bg-[#f6f8f4] pl-10 pr-3 text-sm outline-none placeholder:text-[#a0a79f] focus:ring-2 focus:ring-[#e7f0e7]"
+              className="h-11 w-full rounded-lg bg-[#f6f8f4] pl-10 pr-3 text-sm outline-none placeholder:text-[#7f8981] focus:ring-2 focus:ring-[#e7f0e7]"
             />
           </div>
           <ul role="listbox" className="soft-scrollbar max-h-64 overflow-y-auto py-1">
@@ -5173,11 +5398,11 @@ function CustomerSelect({
                     }`}
                   >
                     <span className="min-w-0">
-                      <span className="block truncate text-sm font-semibold text-[#29382e]">
+                      <span className="block truncate text-sm font-semibold text-[#25372c]">
                         {customer.name}
                       </span>
                       {(customer.phone || customer.address) && (
-                        <span className="block truncate text-xs text-[#8a948c]">
+                        <span className="block truncate text-xs text-[#5f6c63]">
                           {[customer.phone, customer.address].filter(Boolean).join(" · ")}
                         </span>
                       )}
@@ -5189,7 +5414,7 @@ function CustomerSelect({
               );
             })}
             {filtered.length === 0 && (
-              <li className="px-4 py-6 text-center text-sm text-[#8a938c]">
+              <li className="px-4 py-6 text-center text-sm text-[#5f6c63]">
                 {t("No customers match “{query}”.", { query: search })}
               </li>
             )}
@@ -5352,7 +5577,7 @@ function SaleForm({
       <Field label={t("Customer")} required asGroup>
         {isEditing ? (
           <input
-            className={`${inputClass} bg-[#f5f7f3] text-[#6c796f]`}
+            className={`${inputClass} bg-[#f5f7f3] text-[#5f6c63]`}
             value={selectedCustomer?.name ?? t("Customer")}
             disabled
           />
@@ -5394,7 +5619,7 @@ function SaleForm({
       )}
 
       <div>
-        <p className="text-sm font-medium text-[#48574c]">{t("What was sold?")}</p>
+        <p className="text-sm font-medium text-[#47574b]">{t("What was sold?")}</p>
         <div className="mt-1.5 grid grid-cols-3 gap-2">
           {unitOptions.map((option) => {
             const active = saleUnit === option.value;
@@ -5407,12 +5632,12 @@ function SaleForm({
                 className={`flex h-14 flex-col items-center justify-center rounded-2xl border text-sm font-bold transition active:scale-95 ${
                   active
                     ? "border-[#285d42] bg-[#285d42] text-white shadow-[0_6px_16px_rgba(40,93,66,0.25)]"
-                    : "border-[#e2e6df] bg-white text-[#3f4f44]"
+                    : "border-[#e2e6df] bg-white text-[#37463a]"
                 }`}
               >
                 {option.label}
                 <span
-                  className={`text-[11px] font-medium ${active ? "text-white/75" : "text-[#8a948c]"}`}
+                  className={`text-xs font-medium ${active ? "text-white/75" : "text-[#5f6c63]"}`}
                 >
                   {option.hint}
                 </span>
@@ -5477,8 +5702,8 @@ function SaleForm({
 
       <div className="rounded-2xl bg-[#f4f8f3] p-4">
         <div className="flex items-baseline justify-between">
-          <span className="text-sm font-semibold text-[#4d5d52]">{t("Bill amount")}</span>
-          <span className="text-2xl font-bold tracking-[-0.03em] text-[#1f2f25] tabular-nums">
+          <span className="text-sm font-semibold text-[#47574b]">{t("Bill amount")}</span>
+          <span className="text-2xl font-bold tracking-[-0.03em] text-[#25372c] tabular-nums">
             {formatMoney(total)}
           </span>
         </div>
@@ -5497,8 +5722,8 @@ function SaleForm({
         )}
         {advanceApplied > 0 && (
           <div className="mt-1 flex items-center justify-between text-sm">
-            <span className="font-semibold text-[#35483a]">{t("To collect now")}</span>
-            <span className="font-bold text-[#1f2f25] tabular-nums">
+            <span className="font-semibold text-[#37463a]">{t("To collect now")}</span>
+            <span className="font-bold text-[#25372c] tabular-nums">
               {formatMoney(payableTotal)}
             </span>
           </div>
@@ -5512,7 +5737,7 @@ function SaleForm({
 
       <div>
         <div className="flex items-end justify-between gap-2">
-          <label htmlFor="sale-paid" className="text-sm font-medium text-[#48574c]">
+          <label htmlFor="sale-paid" className="text-sm font-medium text-[#47574b]">
             {t("Money received now (₹)")}
           </label>
           <div className="flex gap-1.5">
@@ -5526,7 +5751,7 @@ function SaleForm({
             <button
               type="button"
               onClick={() => setPaid("")}
-              className="h-8 rounded-full border border-[#e2e6df] bg-white px-3 text-xs font-semibold text-[#6b766d] active:scale-95"
+              className="h-8 rounded-full border border-[#e2e6df] bg-white px-3 text-xs font-semibold text-[#5f6c63] active:scale-95"
             >
               {t("None")}
             </button>
@@ -5555,7 +5780,7 @@ function SaleForm({
                 className={`rounded-lg px-3.5 text-sm font-semibold transition ${
                   paymentMethod === method
                     ? "bg-[#285d42] text-white"
-                    : "text-[#6c796f]"
+                    : "text-[#5f6c63]"
                 }`}
               >
                 {method === "cash" ? t("Cash") : "UPI"}
@@ -5589,7 +5814,7 @@ function SaleForm({
           type="button"
           aria-expanded={showMore}
           onClick={() => setShowMore((current) => !current)}
-          className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#516056]"
+          className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#47574b]"
         >
           {t("More options (date, discount, note)")}
           <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
@@ -5660,14 +5885,14 @@ function UpiQr({ shop, amount }: { shop: ShopSettings | null; amount: number }) 
 
   if (!shop) {
     return (
-      <p className="mt-2 rounded-xl bg-[#f6f8f4] px-3 py-2 text-xs text-[#7a857d]">
+      <p className="mt-2 rounded-xl bg-[#f6f8f4] px-3 py-2 text-xs text-[#5f6c63]">
         {t("To show a payment QR, add your UPI ID in Menu → Shop settings.")}
       </p>
     );
   }
   if (amount <= 0) {
     return (
-      <p className="mt-2 rounded-xl bg-[#f6f8f4] px-3 py-2 text-xs text-[#7a857d]">
+      <p className="mt-2 rounded-xl bg-[#f6f8f4] px-3 py-2 text-xs text-[#5f6c63]">
         {t("Enter the money received to show the payment QR.")}
       </p>
     );
@@ -5714,7 +5939,7 @@ function UpiQr({ shop, amount }: { shop: ShopSettings | null; amount: number }) 
         <path d={path} fill="#000" />
       </svg>
       <p className="mt-1 text-lg font-bold tabular-nums">{formatMoney(amount)}</p>
-      <p className="truncate text-xs text-[#6d7a71]">
+      <p className="truncate text-xs text-[#5f6c63]">
         {shop.upi_name} · {shop.upi_id}
       </p>
       <p className="mt-2 text-xs font-medium text-[#9a6133]">
@@ -5782,7 +6007,7 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
       {closing && (
         <>
           <div className="flex items-baseline justify-between rounded-2xl bg-[#f4f8f3] px-4 py-3 text-sm">
-            <span className="font-semibold text-[#4d5d52]">
+            <span className="font-semibold text-[#47574b]">
               {t("Bills ({count})", { count: closing.bill_count })}
             </span>
             <span className="text-lg font-bold tabular-nums">
@@ -5797,7 +6022,7 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
               )
               .map(({ method, cameIn, wentOut }) => (
                 <div key={method} className="flex items-start justify-between gap-3 py-3">
-                  <dt className="text-sm font-medium text-[#48574c]">
+                  <dt className="text-sm font-medium text-[#47574b]">
                     {paymentMethodLabel(method)}
                     {wentOut > 0 && (
                       <span className="mt-0.5 block text-xs font-normal text-[#b25543]">
@@ -5859,7 +6084,7 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
               </p>
             )}
           </div>
-          <p className="text-xs leading-5 text-[#7a857d]">
+          <p className="text-xs leading-5 text-[#5f6c63]">
             {t("Money you spent from the cash box is not counted here. These two amounts are not saved.")}
           </p>
         </>
@@ -6047,7 +6272,7 @@ function PaymentsDueLedgerPage({
             </p>
           </div>
           {summary && !stale && !loading && (
-            <p className="shrink-0 text-xs text-[#8a7a76]">
+            <p className="shrink-0 text-xs text-[#7d5a52]">
               {t(summary.dueCustomerCount === 1 ? "{count} customer" : "{count} customers", { count: summary.dueCustomerCount })}
             </p>
           )}
@@ -6061,7 +6286,7 @@ function PaymentsDueLedgerPage({
             ] as const
           ).map(([label, value, tone]) => (
             <div key={label} className="min-w-0 px-2 first:pl-0 last:pr-0">
-              <dt className="truncate text-[11px] text-[#7a847d]">{label}</dt>
+              <dt className="truncate text-xs text-[#5f6c63]">{label}</dt>
               <dd className={`mt-0.5 truncate text-[15px] font-bold tabular-nums ${tone}`}>
                 {formatMetric(value, loading, stale)}
               </dd>
@@ -6072,7 +6297,7 @@ function PaymentsDueLedgerPage({
 
       <div className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
         <div className="flex items-center justify-between gap-3 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
-          <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
+          <h3 className="text-base font-semibold tracking-[-0.02em] text-[#25372c]">
             {t("Customer dues")}
           </h3>
           <div className="flex items-center gap-2">
@@ -6103,7 +6328,7 @@ function PaymentsDueLedgerPage({
             <div className="relative flex-1">
               <Search
                 size={16}
-                className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#959d96]"
+                className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[#5f6c63]"
               />
               <input
                 type="search"
@@ -6126,7 +6351,7 @@ function PaymentsDueLedgerPage({
               <SlidersHorizontal size={15} />
               <span className="hidden sm:inline">{t("Filters")}</span>
               {filterCount > 0 && (
-                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#285d42] px-1 text-[11px] text-white">
+                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#285d42] px-1 text-xs text-white">
                   {filterCount}
                 </span>
               )}
@@ -6158,7 +6383,7 @@ function PaymentsDueLedgerPage({
           </div>
           {showFilters && (
             <div className="grid gap-2.5 rounded-2xl bg-[#f7f9f5] p-3 sm:grid-cols-3">
-              <label className="block text-xs font-semibold text-[#6d7a71]">
+              <label className="block text-xs font-semibold text-[#5f6c63]">
                 {t("Sort by")}
                 <select
                   className={`${inputClass} !mt-1`}
@@ -6172,7 +6397,7 @@ function PaymentsDueLedgerPage({
                   <option value="name">{t("Name (A–Z)")}</option>
                 </select>
               </label>
-              <label className="block text-xs font-semibold text-[#6d7a71]">
+              <label className="block text-xs font-semibold text-[#5f6c63]">
                 {t("Last paid from")}
                 <input
                   type="date"
@@ -6181,7 +6406,7 @@ function PaymentsDueLedgerPage({
                   onChange={(event) => setFromDate(event.target.value)}
                 />
               </label>
-              <label className="block text-xs font-semibold text-[#6d7a71]">
+              <label className="block text-xs font-semibold text-[#5f6c63]">
                 {t("Last paid to")}
                 <input
                   type="date"
@@ -6225,10 +6450,10 @@ function PaymentsDueLedgerPage({
         ) : filtered.length === 0 ? (
           <div className="px-5 py-14 text-center">
             <HandCoins className="mx-auto text-[#8ca18d]" size={26} />
-            <p className="mt-3 text-sm font-semibold text-[#405046]">
+            <p className="mt-3 text-sm font-semibold text-[#37463a]">
               {status === "due" && !search ? t("No one owes you money 🎉") : t("No customers found")}
             </p>
-            <p className="mt-1 text-xs text-[#8a938c]">
+            <p className="mt-1 text-xs text-[#5f6c63]">
               {status === "due" && !search ? t("All dues are collected.") : t("Try another name or filter.")}
             </p>
           </div>
@@ -6236,7 +6461,7 @@ function PaymentsDueLedgerPage({
           <>
             <div className="hidden overflow-x-auto xl:block">
               <table className="w-full min-w-[1080px] text-left text-xs">
-                <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
+                <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-xs font-semibold uppercase tracking-[0.1em] text-[#5f6c63]">
                   <tr>
                     <th className="px-5 py-3">{t("Customer")}</th>
                     <th className="px-3 py-3 text-right">{t("Old balance")}</th>
@@ -6260,10 +6485,10 @@ function PaymentsDueLedgerPage({
                             className="text-left"
                             onClick={() => onViewLedger(customer)}
                           >
-                            <span className="block text-sm font-semibold text-[#29382e] hover:text-[#285d42]">
+                            <span className="block text-sm font-semibold text-[#25372c] hover:text-[#285d42]">
                               {customer.name}
                             </span>
-                            <span className="mt-0.5 block text-xs text-[#8e9891]">
+                            <span className="mt-0.5 block text-xs text-[#5f6c63]">
                               {customer.phone || t("No phone")}
                             </span>
                           </button>
@@ -6278,7 +6503,7 @@ function PaymentsDueLedgerPage({
                             {formatMoney(customer.opening_balance ?? 0)}
                           </button>
                         </td>
-                        <td className="px-3 py-3.5 text-right font-medium text-[#405046]">
+                        <td className="px-3 py-3.5 text-right font-medium text-[#37463a]">
                           {formatMoney(customer.total_billed ?? 0)}
                         </td>
                         <td className="px-3 py-3.5 text-right font-medium text-[#285d42]">
@@ -6293,12 +6518,12 @@ function PaymentsDueLedgerPage({
                         </td>
                         <td
                           className={`px-3 py-3.5 text-right text-sm font-bold ${
-                            advance > 0 ? "text-sky-700" : "text-[#8d968e]"
+                            advance > 0 ? "text-sky-700" : "text-[#5f6c63]"
                           }`}
                         >
                           {formatMoney(advance)}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3.5 text-xs text-[#69766c]">
+                        <td className="whitespace-nowrap px-3 py-3.5 text-xs text-[#5f6c63]">
                           {customer.last_payment_date
                             ? formatDate(customer.last_payment_date)
                             : "—"}
@@ -6307,7 +6532,7 @@ function PaymentsDueLedgerPage({
                           <div className="flex items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#285d42] px-3.5 text-xs font-semibold text-white transition hover:bg-[#214d37]"
+                              className="inline-flex h-9 items-center gap-1.5 btn-green rounded-full px-3.5 text-xs font-semibold text-white"
                               onClick={() => onReceivePayment(customer)}
                             >
                               <Banknote size={14} />
@@ -6350,7 +6575,7 @@ function PaymentsDueLedgerPage({
                         <span className="block truncate text-[15px] font-semibold text-[#25372c]">
                           {customer.name}
                         </span>
-                        <span className="mt-0.5 block truncate text-xs text-[#86918a]">
+                        <span className="mt-0.5 block truncate text-xs text-[#5f6c63]">
                           {customer.last_payment_date
                             ? t("Last paid {date}", { date: formatShortDate(customer.last_payment_date) })
                             : t("No payment yet")}
@@ -6365,18 +6590,18 @@ function PaymentsDueLedgerPage({
                           {formatMoney(due > 0 ? due : advance)}
                         </span>
                         <span
-                          className={`block text-[11px] font-semibold uppercase tracking-wide ${
-                            due > 0 ? "text-red-400" : advance > 0 ? "text-sky-500" : "text-emerald-600"
+                          className={`block text-xs font-semibold uppercase tracking-wide ${
+                            due > 0 ? "text-red-600" : advance > 0 ? "text-sky-700" : "text-emerald-700"
                           }`}
                         >
                           {due > 0 ? t("Due") : advance > 0 ? t("Advance") : t("Paid")}
                         </span>
                       </span>
                     </button>
-                    <div className="mt-3 flex items-center gap-x-4 gap-y-1 rounded-xl bg-[#f7f9f5] px-3 py-2 text-xs text-[#6f7b72]">
+                    <div className="mt-3 flex items-center gap-x-4 gap-y-1 rounded-xl bg-[#f7f9f5] px-3 py-2 text-xs text-[#5f6c63]">
                       <span>
                         {t("Bills")}{" "}
-                        <strong className="font-semibold text-[#334238]">
+                        <strong className="font-semibold text-[#37463a]">
                           {formatMoney(customer.total_billed ?? 0)}
                         </strong>
                       </span>
@@ -6400,7 +6625,7 @@ function PaymentsDueLedgerPage({
                     <div className="mt-3 flex gap-2">
                       <button
                         type="button"
-                        className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-[#285d42] text-sm font-semibold text-white shadow-sm transition active:scale-[0.98]"
+                        className="inline-flex h-11 flex-1 items-center justify-center gap-2 btn-green rounded-xl text-sm font-semibold text-white"
                         onClick={() => onReceivePayment(customer)}
                       >
                         <Banknote size={17} />
@@ -6409,7 +6634,7 @@ function PaymentsDueLedgerPage({
                       <button
                         type="button"
                         aria-label={`${customer.name} history`}
-                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95"
+                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#47574b] transition active:scale-95"
                         onClick={() => onViewLedger(customer)}
                       >
                         <BookOpen size={18} />
@@ -6432,7 +6657,7 @@ function PaymentsDueLedgerPage({
         )}
 
         {pageCount > 1 || filtered.length > 10 ? (
-          <div className="flex items-center justify-between gap-3 border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#8d968e] sm:px-5">
+          <div className="flex items-center justify-between gap-3 border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#5f6c63] sm:px-5">
             <span>
               {filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
               {Math.min(currentPage * pageSize, filtered.length)} {t("of")} {filtered.length}
@@ -6454,7 +6679,7 @@ function PaymentsDueLedgerPage({
               >
                 <ChevronDown size={17} className="rotate-90" />
               </IconAction>
-              <span className="min-w-10 text-center font-semibold text-[#5b665e]">
+              <span className="min-w-10 text-center font-semibold text-[#47574b]">
                 {currentPage} / {pageCount}
               </span>
               <IconAction
@@ -6466,7 +6691,7 @@ function PaymentsDueLedgerPage({
             </div>
           </div>
         ) : (
-          <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#8d968e] sm:px-5">
+          <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#5f6c63] sm:px-5">
             {t(filtered.length === 1 ? "{count} customer" : "{count} customers", { count: filtered.length })}
           </div>
         )}
@@ -6508,7 +6733,7 @@ function OpeningBalanceForm({
       {customer && (
         <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#f6f8f4] px-3.5 py-3 text-xs">
           <div>
-            <span className="block text-[11px] uppercase tracking-wider text-[#818d83]">
+            <span className="block text-xs uppercase tracking-wider text-[#5f6c63]">
               {t("Old balance now")}
             </span>
             <span className="mt-1 block font-semibold text-[#8b6139]">
@@ -6516,7 +6741,7 @@ function OpeningBalanceForm({
             </span>
           </div>
           <div className="text-right">
-            <span className="block text-[11px] uppercase tracking-wider text-[#818d83]">
+            <span className="block text-xs uppercase tracking-wider text-[#5f6c63]">
               {t("Total due now")}
             </span>
             <span className="mt-1 block font-semibold text-red-600">
@@ -6611,13 +6836,13 @@ function ReminderModal({
       <div className="rounded-xl border border-[#e4e9e1] bg-[#f8faf7] p-4 text-sm">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <p className="font-semibold text-[#29382e]">{customer.name}</p>
-            <p className="mt-0.5 text-xs text-[#7f8981]">
+            <p className="font-semibold text-[#25372c]">{customer.name}</p>
+            <p className="mt-0.5 text-xs text-[#5f6c63]">
               {customer.phone || t("No phone number saved")}
             </p>
           </div>
           <div className="text-right">
-            <p className="text-[11px] uppercase tracking-wider text-[#818d83]">
+            <p className="text-xs uppercase tracking-wider text-[#5f6c63]">
               {t("Due")}
             </p>
             <p className="mt-0.5 font-bold text-red-600">{formatMoney(due)}</p>
@@ -6635,7 +6860,7 @@ function ReminderModal({
         </ErrorNotice>
       )}
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm font-medium text-[#48574c]">{t("Language")}</p>
+        <p className="text-sm font-medium text-[#47574b]">{t("Language")}</p>
         <div className="flex rounded-xl border border-[#e2e6df] bg-white p-1">
           {(
             [
@@ -6650,7 +6875,7 @@ function ReminderModal({
               className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
                 language === value
                   ? "bg-[#edf4eb] text-[#285d42]"
-                  : "text-[#717b74]"
+                  : "text-[#5f6c63]"
               }`}
             >
               {label}
@@ -6666,7 +6891,7 @@ function ReminderModal({
           maxLength={1200}
         />
       </Field>
-      <p className="rounded-lg border border-dashed border-[#dce5da] bg-[#fbfcfa] px-3 py-2 text-xs leading-4 text-[#77857a]">
+      <p className="rounded-lg border border-dashed border-[#dce5da] bg-[#fbfcfa] px-3 py-2 text-xs leading-4 text-[#5f6c63]">
         {t("Opens WhatsApp. Check the message, then press send.")}
       </p>
       <div className="flex flex-col-reverse gap-2 border-t border-[#eef0eb] pt-4 sm:flex-row sm:justify-end">
@@ -6761,8 +6986,8 @@ function PaymentForm({
 
       <div>
         <div className="flex items-end justify-between gap-2">
-          <label htmlFor="payment-amount" className="text-sm font-medium text-[#48574c]">
-            {t("Amount received (₹)")} <span className="text-[#ad6a42]">*</span>
+          <label htmlFor="payment-amount" className="text-sm font-medium text-[#47574b]">
+            {t("Amount received (₹)")} <span className="text-[#9a6133]">*</span>
           </label>
           {pendingDue > 0 && (
             <button
@@ -6804,7 +7029,7 @@ function PaymentForm({
               className={`h-10 rounded-xl border text-sm font-semibold transition active:scale-95 ${
                 paymentMethod === method
                   ? "border-[#285d42] bg-[#285d42] text-white"
-                  : "border-[#e2e6df] bg-white text-[#6c796f]"
+                  : "border-[#e2e6df] bg-white text-[#5f6c63]"
               }`}
             >
               {label}
@@ -6831,7 +7056,7 @@ function PaymentForm({
           </p>
         )}
         {appliedToDue > 0 && remainingDue > 0 && (
-          <p className="mt-1 px-1 text-xs text-[#8a948c]">
+          <p className="mt-1 px-1 text-xs text-[#5f6c63]">
             {t("{amount} goes to the due.", { amount: formatMoney(appliedToDue) })}
           </p>
         )}
@@ -6842,7 +7067,7 @@ function PaymentForm({
           type="button"
           aria-expanded={showMore}
           onClick={() => setShowMore((current) => !current)}
-          className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#516056]"
+          className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#47574b]"
         >
           {t("More options (date, UPI ref, note)")}
           <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
@@ -7062,7 +7287,7 @@ function LedgerView({
           <p className="truncate text-[15px] font-semibold text-[#25372c]">
             {customer.name}
           </p>
-          <p className="truncate text-xs text-[#7d887f]">
+          <p className="truncate text-xs text-[#5f6c63]">
             {customer.phone || t("No phone")}
           </p>
         </div>
@@ -7081,8 +7306,8 @@ function LedgerView({
             )}
           </p>
           <p
-            className={`text-[11px] font-semibold uppercase tracking-wide ${
-              hasDue ? "text-red-400" : hasAdvance ? "text-sky-500" : "text-emerald-600"
+            className={`text-xs font-semibold uppercase tracking-wide ${
+              hasDue ? "text-red-600" : hasAdvance ? "text-sky-700" : "text-emerald-700"
             }`}
           >
             {hasDue ? t("Due") : hasAdvance ? t("Advance") : t("Settled")}
@@ -7093,7 +7318,7 @@ function LedgerView({
       <div className="mt-3 flex gap-2">
         <button
           type="button"
-          className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-[#285d42] text-sm font-semibold text-white shadow-sm transition active:scale-[0.98]"
+          className="inline-flex h-11 flex-1 items-center justify-center gap-2 btn-green rounded-xl text-sm font-semibold text-white"
           onClick={onReceivePayment}
         >
           <Banknote size={17} />
@@ -7115,7 +7340,7 @@ function LedgerView({
           title={t("Print")}
           onClick={printLedger}
           disabled={loading || filteredEntries.length === 0}
-          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95 disabled:opacity-40"
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#47574b] transition active:scale-95 disabled:opacity-40"
         >
           <Printer size={18} />
         </button>
@@ -7125,7 +7350,7 @@ function LedgerView({
           title={t("Download as Excel (CSV)")}
           onClick={exportLedger}
           disabled={filteredEntries.length === 0}
-          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95 disabled:opacity-40"
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#47574b] transition active:scale-95 disabled:opacity-40"
         >
           <Download size={18} />
         </button>
@@ -7186,7 +7411,7 @@ function LedgerView({
             placeholder={t("Search note or UPI ref")}
             aria-label={t("Search")}
           />
-          <label className="text-xs font-semibold text-[#6d7a71]">
+          <label className="text-xs font-semibold text-[#5f6c63]">
             {t("From")}
             <input
               type="date"
@@ -7195,7 +7420,7 @@ function LedgerView({
               onChange={(event) => setFromDate(event.target.value)}
             />
           </label>
-          <label className="text-xs font-semibold text-[#6d7a71]">
+          <label className="text-xs font-semibold text-[#5f6c63]">
             {t("To")}
             <input
               type="date"
@@ -7204,7 +7429,7 @@ function LedgerView({
               onChange={(event) => setToDate(event.target.value)}
             />
           </label>
-          <label className="col-span-2 text-xs font-semibold text-[#6d7a71]">
+          <label className="col-span-2 text-xs font-semibold text-[#5f6c63]">
             {t("Paid by")}
             <select
               className={`${inputClass} !mt-1`}
@@ -7249,7 +7474,7 @@ function LedgerView({
         ) : filteredEntries.length === 0 ? (
           <div className="py-10 text-center">
             <BookOpen className="mx-auto text-[#8ca18d]" size={22} />
-            <p className="mt-2 text-sm font-semibold text-[#405046]">
+            <p className="mt-2 text-sm font-semibold text-[#37463a]">
               {entries.length === 0 ? t("Nothing here yet") : t("Nothing matches")}
             </p>
           </div>
@@ -7280,7 +7505,7 @@ function LedgerView({
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-2">
-                      <p className="truncate text-sm font-semibold text-[#2f3f33]">
+                      <p className="truncate text-sm font-semibold text-[#25372c]">
                         {isSale
                           ? entry.sale_unit === "bulk"
                             ? t("Sale · {items}", { items: `${entry.sale_quantity} ${t("kg")}` })
@@ -7291,7 +7516,7 @@ function LedgerView({
                       </p>
                       <p
                         className={`shrink-0 text-sm font-bold tabular-nums ${
-                          isSale || isOpening ? "text-[#2f3f33]" : "text-[#285d42]"
+                          isSale || isOpening ? "text-[#25372c]" : "text-[#285d42]"
                         }`}
                       >
                         {isSale || isOpening
@@ -7300,7 +7525,7 @@ function LedgerView({
                       </p>
                     </div>
                     <div className="mt-0.5 flex items-start justify-between gap-2 text-xs">
-                      <span className="min-w-0 text-[#88948a]">
+                      <span className="min-w-0 text-[#5f6c63]">
                         {formatShortDate(entry.date)} · {entryTime(entry)}
                         {isSale && entry.credit > 0 && (
                           <span className="text-[#285d42]">
@@ -7323,10 +7548,10 @@ function LedgerView({
                       <span
                         className={`shrink-0 font-semibold ${
                           running > 0
-                            ? "text-red-500"
+                            ? "text-red-600"
                             : running < 0
                               ? "text-sky-600"
-                              : "text-[#98a19a]"
+                              : "text-[#5f6c63]"
                         }`}
                       >
                         {formatSignedBalance(running)}
@@ -7339,10 +7564,10 @@ function LedgerView({
           </ul>
         )}
         {filteredEntries.length > 0 && (
-          <div className="flex items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fafbf8] px-3.5 py-2.5 text-xs text-[#6f7b72]">
+          <div className="flex items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fafbf8] px-3.5 py-2.5 text-xs text-[#5f6c63]">
             <span>{t("{count} entries", { count: filteredEntries.length })}</span>
             <span>
-              {t("Bills")} <strong className="text-[#334238]">{formatMoney(totalDebit)}</strong>
+              {t("Bills")} <strong className="text-[#37463a]">{formatMoney(totalDebit)}</strong>
               {" · "}{t("Paid")} <strong className="text-[#285d42]">{formatMoney(totalCredit)}</strong>
             </span>
           </div>

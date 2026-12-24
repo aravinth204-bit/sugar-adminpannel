@@ -99,6 +99,14 @@ const TAMIL: Record<string, string> = {
     "மின்னஞ்சல் அல்லது கடவுச்சொல் தவறு.",
   "Close without saving?":
     "சேமிக்காமல் மூடவா?",
+  "What you typed will be lost.":
+    "நீங்கள் உள்ளிட்டது அழிந்துவிடும்.",
+  "Keep typing":
+    "தொடரவும்",
+  "Install app":
+    "செயலியை நிறுவு",
+  "In Safari, tap the Share button, then “Add to Home Screen”.":
+    "Safari-இல் Share பொத்தானை அழுத்தி, “Add to Home Screen” தேர்ந்தெடுங்கள்.",
   "Customer added ✓":
     "வாடிக்கையாளர் சேர்க்கப்பட்டார் ✓",
   "Customer details updated successfully.":
@@ -151,12 +159,18 @@ const TAMIL: Record<string, string> = {
     "இருப்பு சேமிக்கப்பட்டது.",
   "Shop settings saved ✓":
     "கடை அமைப்பு சேமிக்கப்பட்டது ✓",
-  "Delete {name}? Their cancelled sales are deleted too. This cannot be undone.":
-    "{name} நீக்கவா? ரத்து செய்த விற்பனைகளும் நீக்கப்படும். இதைத் திரும்பப் பெற முடியாது.",
-  "Delete the payment of {amount} on {date}? The customer's due will go up by this amount.":
-    "{date} அன்று வாங்கிய {amount} வரவை நீக்கவா? வாடிக்கையாளரின் பாக்கி இந்த அளவு கூடும்.",
-  "Delete the stock entry of {quantity} ({size}) added on {date}?":
-    "{date} அன்று சேர்த்த {quantity} ({size}) இருப்பு பதிவை நீக்கவா?",
+  "Delete {name}?":
+    "{name} நீக்கவா?",
+  "Their cancelled sales are deleted too. This cannot be undone.":
+    "ரத்து செய்த விற்பனைகளும் நீக்கப்படும். இதைத் திரும்பப் பெற முடியாது.",
+  "Delete this {amount} payment?":
+    "{amount} வரவை நீக்கவா?",
+  "Received on {date}. The customer's due will go up by this amount.":
+    "{date} அன்று வாங்கியது. வாடிக்கையாளரின் பாக்கி இந்த அளவு கூடும்.",
+  "Delete this stock entry?":
+    "இந்த இருப்பு பதிவை நீக்கவா?",
+  "{quantity} ({size}) added on {date}. Stock in hand will go down by this much.":
+    "{date} அன்று சேர்த்தது: {quantity} ({size}). கையில் உள்ள இருப்பு இந்த அளவு குறையும்.",
   "Welcome back":
     "வணக்கம்",
   "Sign in to see your sales and dues.":

@@ -824,7 +824,9 @@ export async function fetchCustomerLedger(
   const chronological = entries.sort(
     (left, right) =>
       left.date.localeCompare(right.date) ||
-      left.paid_at.localeCompare(right.paid_at) ||
+      // The payment form has no seconds, so compare minutes. Otherwise a payment
+      // in the same minute as its sale is listed before the sale.
+      left.paid_at.slice(0, 16).localeCompare(right.paid_at.slice(0, 16)) ||
       left.created_at.localeCompare(right.created_at),
   );
   let runningBalance = 0;
