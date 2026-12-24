@@ -195,6 +195,12 @@ export type Database = {
         };
         Relationships: [];
       };
+      shop_settings: {
+        Row: { id: boolean; upi_id: string; upi_name: string };
+        Insert: { id?: boolean; upi_id: string; upi_name: string };
+        Update: { id?: boolean; upi_id?: string; upi_name?: string };
+        Relationships: [];
+      };
     };
     Views: Record<string, never>;
     Functions: {
@@ -303,6 +309,19 @@ export type Database = {
             last_payment_date: string | null;
           }[];
           daily_totals: Record<string, { sales: number; collection: number }>;
+        };
+      };
+      fetch_day_closing: {
+        Args: { p_date: string; p_timezone?: string };
+        Returns: {
+          bill_count: number;
+          bill_total: number;
+          methods: Partial<
+            Record<
+              "cash" | "upi" | "bank" | "other",
+              { came_in: number; went_out: number }
+            >
+          >;
         };
       };
       fetch_stock_sold: {

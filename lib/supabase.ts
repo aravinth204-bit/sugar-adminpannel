@@ -256,9 +256,9 @@ export function getSupabaseClient(): SupabaseClient<Database> {
 }
 
 function toError(error: QueryError): Error {
-  // PGRST202: the database does not have this function yet.
+  // The database does not have this function (202) or table (205) yet.
   return new Error(
-    error.code === "PGRST202"
+    error.code === "PGRST202" || error.code === "PGRST205"
       ? "The database is not up to date. Apply the latest file in supabase/migrations/ to your Supabase project, then refresh."
       : error.message,
   );
@@ -1001,4 +1001,43 @@ export async function addStockEntry(input: {
     );
   }
   return requireSaved(data, error);
+}
+
+export type DayClosing =
+  Database["public"]["Functions"]["fetch_day_closing"]["Returns"];
+
+export async function fetchDayClosing(date: string): Promise<DayClosing> {
+  const { data, error } = await getSupabaseClient().rpc("fetch_day_closing", {
+    p_date: date,
+    p_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  });
+  return requireData(data, error);
+}
+
+export type ShopSettings = { upi_id: string; upi_name: string };
+
+export async function fetchShopSettings(): Promise<ShopSettings | null> {
+  const { data, error } = await getSupabaseClient()
+    .from("shop_settings")
+    .select("upi_id, upi_name")
+    .maybeSingle();
+  if (error) throw toError(error);
+  return data;
+}
+
+export async function saveShopSettings(
+  settings: ShopSettings,
+): Promise<ShopSettings> {
+  const upi_id = settings.upi_id.trim();
+  const upi_name = settings.upi_name.trim();
+  if (!/^[A-Za-z0-9._-]{2,100}@[A-Za-z][A-Za-z0-9.-]{1,60}$/.test(upi_id)) {
+    throw new Error("Enter a valid UPI ID, like name@bank.");
+  }
+  if (!upi_name) throw new Error("Enter the name on the bank account.");
+  const { data, error } = await getSupabaseClient()
+    .from("shop_settings")
+    .upsert({ id: true, upi_id, upi_name })
+    .select("upi_id, upi_name")
+    .single();
+  return requireData(data, error);
 }

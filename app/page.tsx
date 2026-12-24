@@ -20,7 +20,6 @@ import {
   LayoutDashboard,
   LoaderCircle,
   LogOut,
-  MapPin,
   Menu,
   MessageCircle,
   MoreVertical,
@@ -28,8 +27,10 @@ import {
   Plus,
   PackagePlus,
   Printer,
+  QrCode,
   RefreshCw,
   Search,
+  Settings,
   ShoppingBag,
   SlidersHorizontal,
   Trash2,
@@ -45,6 +46,7 @@ import {
   useRef,
   useState,
 } from "react";
+import qrcode from "qrcode-generator";
 import {
   addCustomer,
   addDailySale,
@@ -55,25 +57,31 @@ import {
   deletePayment,
   deleteStockEntry,
   fetchCustomerLedger,
+  fetchDayClosing,
   fetchSale,
   fetchSalesHistory,
+  fetchShopSettings,
   fetchStockOverview,
   getBusinessDate,
   getSupabaseClient,
   newRequestId,
   recordStandalonePayment,
+  saveShopSettings,
   setOpeningBalance,
   updateSale,
   type Customer,
   type CustomerSummaryResult,
   type DailyTotals,
+  type DayClosing,
   type LedgerEntry,
   type PaymentMethod,
   type SaleRecord,
+  type ShopSettings,
   type StockEntry,
   type StockOverview,
   type StockUnit,
 } from "@/lib/supabase";
+import { dateLocale, setLanguage, t, useLanguage, type Language } from "@/lib/i18n";
 import {
   createCustomer,
   editCustomer,
@@ -101,15 +109,15 @@ function formatMoney(amount: number) {
 }
 
 function formatOptionalMoney(amount: number | null) {
-  return amount === null ? "Unavailable" : formatMoney(amount);
+  return amount === null ? t("Unavailable") : formatMoney(amount);
 }
 
 /** Running balance in plain words: positive = customer owes, negative = advance. */
 function formatSignedBalance(amount: number) {
   const rounded = Math.round(amount * 100) / 100;
-  if (rounded > 0) return `${formatMoney(rounded)} due`;
-  if (rounded < 0) return `${formatMoney(Math.abs(rounded))} advance`;
-  return "Settled";
+  if (rounded > 0) return t("{amount} due", { amount: formatMoney(rounded) });
+  if (rounded < 0) return t("{amount} advance", { amount: formatMoney(Math.abs(rounded)) });
+  return t("Settled");
 }
 
 function formatMetric(
@@ -117,13 +125,21 @@ function formatMetric(
   loading: boolean,
   stale: boolean,
 ) {
-  if (loading) return "…";
-  if (stale || amount == null) return "Unavailable";
+  if (loading) {
+    return (
+      <span
+        role="img"
+        aria-label={t("Loading…")}
+        className="skeleton inline-block h-[0.8em] w-[4em] max-w-full rounded-md bg-current align-middle"
+      />
+    );
+  }
+  if (stale || amount == null) return t("Unavailable");
   return formatMoney(amount);
 }
 
 function formatDate(value: string) {
-  return new Intl.DateTimeFormat("en-IN", {
+  return new Intl.DateTimeFormat(dateLocale(), {
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -132,17 +148,17 @@ function formatDate(value: string) {
 
 function formatShortDate(value: string) {
   const date = value.slice(0, 10);
-  if (date === getBusinessDate()) return "Today";
+  if (date === getBusinessDate()) return t("Today");
   const yesterday = new Date();
   yesterday.setDate(yesterday.getDate() - 1);
-  if (date === getBusinessDate(yesterday)) return "Yesterday";
-  return new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" }).format(
+  if (date === getBusinessDate(yesterday)) return t("Yesterday");
+  return new Intl.DateTimeFormat(dateLocale(), { day: "numeric", month: "short" }).format(
     new Date(`${date}T12:00:00`),
   );
 }
 
 function formatBusinessDate(value: string) {
-  return new Intl.DateTimeFormat("en-IN", {
+  return new Intl.DateTimeFormat(dateLocale(), {
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -210,7 +226,6 @@ function matchesCustomerStatus(
 type ModalKind =
   | "customer"
   | "edit-customer"
-  | "customer-details"
   | "sale"
   | "edit-sale"
   | "cancel-sale"
@@ -220,9 +235,12 @@ type ModalKind =
   | "reminder"
   | "opening-balance"
   | "stock"
+  | "day-closing"
+  | "shop-settings"
   | null;
 
 export default function Home() {
+  const language = useLanguage();
   const [configured, setConfigured] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
@@ -262,6 +280,7 @@ export default function Home() {
   >("overview");
   const [mobileMenu, setMobileMenu] = useState(false);
 
+  const [shop, setShop] = useState<ShopSettings | null>(null);
   const [stock, setStock] = useState<StockOverview | null>(null);
   const [stockLoading, setStockLoading] = useState(false);
   const [stockError, setStockError] = useState("");
@@ -297,6 +316,8 @@ export default function Home() {
 
   useEffect(() => {
     if (!successMessage) return;
+    // Android only: iPhone browsers have no vibration.
+    navigator.vibrate?.(30);
     const timer = window.setTimeout(
       () => setSuccessMessage(""),
       // Longer after a sale: there is a "Send bill" button to tap.
@@ -352,7 +373,7 @@ export default function Home() {
     } catch (error) {
       setDataStale(true);
       setDataError(
-        error instanceof Error ? error.message : "Unable to load customer records.",
+        error instanceof Error ? error.message : t("Unable to load customer records."),
       );
       return false;
     } finally {
@@ -361,7 +382,10 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (authenticated) void refreshCustomers();
+    if (!authenticated) return;
+    void refreshCustomers();
+    // Only the payment QR needs this; without it the form says how to set it.
+    void fetchShopSettings().then(setShop, () => {});
   }, [authenticated, refreshCustomers]);
 
   const refreshStock = useCallback(async () => {
@@ -371,7 +395,7 @@ export default function Home() {
       setStock(await fetchStockOverview());
     } catch (error) {
       setStockError(
-        error instanceof Error ? error.message : "Unable to load stock records.",
+        error instanceof Error ? error.message : t("Unable to load stock records."),
       );
     } finally {
       setStockLoading(false);
@@ -399,7 +423,7 @@ export default function Home() {
       );
     } catch (error) {
       setSalesHistoryError(
-        error instanceof Error ? error.message : "Unable to load sales history.",
+        error instanceof Error ? error.message : t("Unable to load sales history."),
       );
     } finally {
       setSalesHistoryLoading(false);
@@ -426,7 +450,7 @@ export default function Home() {
         setFormError(
           error instanceof Error
             ? error.message
-            : "Unable to load transaction history.",
+            : t("Unable to load transaction history."),
         );
       }
       return false;
@@ -510,8 +534,8 @@ export default function Home() {
     : null;
 
   const monthKey = businessDate.slice(0, 7);
-  const monthLabel = new Intl.DateTimeFormat("en-IN", {
-    month: "long",
+  const monthLabel = new Intl.DateTimeFormat(dateLocale(), {
+    month: "short",
     year: "numeric",
   }).format(new Date(`${monthKey}-01T12:00:00`));
   const monthlySales =
@@ -534,7 +558,7 @@ export default function Home() {
       });
       if (error) throw error;
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : "Unable to sign in.");
+      setAuthError(error instanceof Error ? error.message : t("Unable to sign in."));
     } finally {
       setAuthBusy(false);
     }
@@ -561,7 +585,7 @@ export default function Home() {
     requestId.current = newRequestId();
     formDirty.current = false;
     setModal(kind);
-    if ((kind === "ledger" || kind === "customer-details") && customer) {
+    if (kind === "ledger" && customer) {
       openLedgerFor(customer.id);
     }
   }
@@ -592,7 +616,7 @@ export default function Home() {
   /** Close by back button, backdrop or Escape: easy to do by accident. */
   function dismissModal() {
     if (saving) return;
-    if (formDirty.current && !window.confirm("Close without saving?")) return;
+    if (formDirty.current && !window.confirm(t("Close without saving?"))) return;
     closeModal();
   }
 
@@ -704,7 +728,7 @@ export default function Home() {
       setModal(null);
       setSuccessMessage(
         refreshed
-          ? "Customer added ✓"
+          ? t("Customer added ✓")
           : "Customer added. Some balances did not load — tap refresh.",
       );
     } catch (error) {
@@ -744,8 +768,8 @@ export default function Home() {
       setSelectedCustomer(null);
       setSuccessMessage(
         refreshed
-          ? "Customer details updated successfully."
-          : "Customer details updated.",
+          ? t("Customer details updated successfully.")
+          : t("Customer details updated."),
       );
     } catch (error) {
       setFormError(
@@ -804,7 +828,7 @@ export default function Home() {
       setSuccessMessage(
         customersRefreshed
           ? SALE_SAVED
-          : "Saved, but the list did not reload. Tap refresh.",
+          : t("Saved, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       const message =
@@ -852,8 +876,8 @@ export default function Home() {
       setSelectedSale(null);
       setSuccessMessage(
         customersRefreshed
-          ? "Sale updated ✓"
-          : "Saved, but the list did not reload. Tap refresh.",
+          ? t("Sale updated ✓")
+          : t("Saved, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Unable to update sale.");
@@ -882,8 +906,8 @@ export default function Home() {
       setSelectedSale(null);
       setSuccessMessage(
         customersRefreshed
-          ? "Sale cancelled ✓"
-          : "Saved, but the list did not reload. Tap refresh.",
+          ? t("Sale cancelled ✓")
+          : t("Saved, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       setFormError(
@@ -935,9 +959,9 @@ export default function Home() {
           ? "Payment saved ✓ (history did not reload — open the customer again)"
           : customersRefreshed
             ? advanceAdded > 0
-              ? `Payment saved ✓ ${formatMoney(advanceAdded)} kept as advance.`
-              : "Payment saved ✓"
-            : "Saved, but the list did not reload. Tap refresh.",
+              ? t("Payment saved ✓ {amount} kept as advance.", { amount: formatMoney(advanceAdded) })
+              : t("Payment saved ✓")
+            : t("Saved, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Unable to record payment.");
@@ -950,7 +974,7 @@ export default function Home() {
     if (
       saving ||
       !window.confirm(
-        `Delete ${customer.name}? Their cancelled sales are deleted too. This cannot be undone.`,
+        t("Delete {name}? Their cancelled sales are deleted too. This cannot be undone.", { name: customer.name }),
       )
     ) {
       return;
@@ -963,8 +987,8 @@ export default function Home() {
       const refreshed = await refreshCustomers();
       setSuccessMessage(
         refreshed
-          ? "Customer deleted ✓"
-          : "Deleted, but the list did not reload. Tap refresh.",
+          ? t("Customer deleted ✓")
+          : t("Deleted, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       setFormError(
@@ -979,7 +1003,7 @@ export default function Home() {
     if (
       saving ||
       !window.confirm(
-        `Delete the payment of ${formatMoney(entry.credit)} on ${formatDate(entry.date)}? The customer's due will go up by this amount.`,
+        t("Delete the payment of {amount} on {date}? The customer's due will go up by this amount.", { amount: formatMoney(entry.credit), date: formatDate(entry.date) }),
       )
     ) {
       return;
@@ -992,8 +1016,8 @@ export default function Home() {
       await reloadLedger();
       setSuccessMessage(
         customersRefreshed
-          ? "Payment deleted ✓"
-          : "Deleted, but the list did not reload. Tap refresh.",
+          ? t("Payment deleted ✓")
+          : t("Deleted, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       setFormError(
@@ -1008,7 +1032,7 @@ export default function Home() {
     if (
       saving ||
       !window.confirm(
-        `Delete the stock entry of ${Number(entry.quantity)} (${STOCK_UNIT_META[entry.stock_unit].shortLabel}) added on ${formatDate(entry.added_on)}?`,
+        t("Delete the stock entry of {quantity} ({size}) added on {date}?", { quantity: Number(entry.quantity), size: t(STOCK_UNIT_META[entry.stock_unit].shortLabel), date: formatDate(entry.added_on) }),
       )
     ) {
       return;
@@ -1021,6 +1045,29 @@ export default function Home() {
     } catch (error) {
       setStockError(
         error instanceof Error ? error.message : "Unable to delete the stock entry.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleShopSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setFormError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      setShop(
+        await saveShopSettings({
+          upi_id: String(form.get("upiId") ?? ""),
+          upi_name: String(form.get("upiName") ?? ""),
+        }),
+      );
+      setModal(null);
+      setSuccessMessage("Shop settings saved ✓");
+    } catch (error) {
+      setFormError(
+        error instanceof Error ? error.message : "Unable to save the settings.",
       );
     } finally {
       setSaving(false);
@@ -1046,8 +1093,8 @@ export default function Home() {
       setSelectedCustomer(null);
       setSuccessMessage(
         refreshed
-          ? "Old balance saved ✓"
-          : "Saved, but the list did not reload. Tap refresh.",
+          ? t("Old balance saved ✓")
+          : t("Saved, but the list did not reload. Tap refresh."),
       );
     } catch (error) {
       setFormError(
@@ -1104,16 +1151,16 @@ export default function Home() {
           <BrandMark />
           <div className="mt-10">
             <h1 className="text-3xl font-bold tracking-[-0.04em]">
-              Welcome back
+              {t("Welcome back")}
             </h1>
             <p className="mt-2 text-sm leading-6 text-[#7b847e]">
-              Sign in to see your sales and dues.
+              {t("Sign in to see your sales and dues.")}
             </p>
           </div>
           {configured ? (
             <form onSubmit={handleSignIn} className="mt-8 space-y-4">
               <label className="block text-sm font-medium text-[#354139]">
-                Email address
+                {t("Email address")}
                 <input
                   className={inputClass}
                   type="email"
@@ -1121,11 +1168,11 @@ export default function Home() {
                   required
                   value={email}
                   onChange={(event) => setEmail(event.target.value)}
-                  placeholder="Email"
+                  placeholder={t("Email")}
                 />
               </label>
               <label className="block text-sm font-medium text-[#354139]">
-                Password
+                {t("Password")}
                 <input
                   className={inputClass}
                   type="password"
@@ -1133,19 +1180,19 @@ export default function Home() {
                   required
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
-                  placeholder="Password"
+                  placeholder={t("Password")}
                 />
               </label>
-              {authError && <ErrorNotice>{authError}</ErrorNotice>}
+              {authError && <ErrorNotice>{t(authError)}</ErrorNotice>}
               <button className={`${primaryButton} w-full`} disabled={authBusy}>
                 {authBusy ? <LoaderCircle className="animate-spin" size={17} /> : null}
-                Sign in
+                {t("Sign in")}
               </button>
 
             </form>
           ) : (
             <div className="mt-8">
-              <ErrorNotice>{authError}</ErrorNotice>
+              <ErrorNotice>{t(authError)}</ErrorNotice>
               <p className="mt-4 text-sm leading-6 text-[#7b847e]">
                 Copy{" "}
                 <code className="rounded bg-[#f3f4f1] px-1.5 py-1">
@@ -1162,9 +1209,12 @@ export default function Home() {
               </p>
             </div>
           )}
-          <p className="mt-8 flex items-center gap-1.5 text-xs text-[#909890]">
+          <div className="mt-8">
+            <LanguageSwitch language={language} />
+          </div>
+          <p className="mt-6 flex items-center gap-1.5 text-xs text-[#909890]">
             <span className="h-1.5 w-1.5 rounded-full bg-[#6da57a]" />
-            Your data is private and safe
+            {t("Your data is private and safe")}
           </p>
         </section>
       </main>
@@ -1176,7 +1226,7 @@ export default function Home() {
       {mobileMenu && (
         <button
           type="button"
-          aria-label="Close navigation"
+          aria-label={t("Close navigation")}
           className="fixed inset-0 z-30 bg-[#14241b]/35 lg:hidden"
           onClick={() => setMobileMenu(false)}
         />
@@ -1190,7 +1240,7 @@ export default function Home() {
         <BrandMark />
         <div className="mt-10">
           <p className="mb-3 px-3 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#a0a79f]">
-            Workspace
+            {t("Workspace")}
           </p>
           {NAV_ITEMS.map(({ tab, label, icon: Icon }) => (
             <button
@@ -1205,28 +1255,40 @@ export default function Home() {
               }`}
             >
               <Icon size={18} strokeWidth={1.8} />
-              {label}
+              {t(label)}
             </button>
           ))}
         </div>
 
         <div className="mt-auto">
-          <div className="rounded-2xl bg-[#f5f7f3] p-4">
+          <LanguageSwitch language={language} />
+          <div className="mt-4 rounded-2xl bg-[#f5f7f3] p-4">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white text-[#598365] shadow-sm">
               <CircleHelp size={18} />
             </div>
-            <p className="mt-3 text-sm font-semibold text-[#2d3c32]">Tip</p>
+            <p className="mt-3 text-sm font-semibold text-[#2d3c32]">{t("Tip")}</p>
             <p className="mt-1 text-xs leading-5 text-[#818b83]">
-              Save every sale and payment the same day.
+              {t("Save every sale and payment the same day.")}
             </p>
           </div>
           <button
             type="button"
+            onClick={() => {
+              setMobileMenu(false);
+              openModal("shop-settings");
+            }}
+            className="mt-4 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#717b74] hover:bg-[#f7f8f5] hover:text-[#25372c]"
+          >
+            <Settings size={17} />
+            {t("Shop settings")}
+          </button>
+          <button
+            type="button"
             onClick={handleSignOut}
-            className="mt-4 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#7b847e] hover:bg-[#f7f8f5] hover:text-[#25372c]"
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-[#7b847e] hover:bg-[#f7f8f5] hover:text-[#25372c]"
           >
             <LogOut size={17} />
-            Sign out
+            {t("Sign out")}
           </button>
           <p className="mt-3 px-3 text-xs text-[#a0a79f]">Karumbu Ledger · v1.0</p>
         </div>
@@ -1238,7 +1300,7 @@ export default function Home() {
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
-                aria-label="Open navigation"
+                aria-label={t("Open navigation")}
                 className="-ml-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#56645a] hover:bg-white active:bg-white lg:hidden"
                 onClick={() => setMobileMenu(true)}
               >
@@ -1249,14 +1311,14 @@ export default function Home() {
                   கரும்பு சர்க்கரை
                 </h1>
                 <p className="hidden text-xs text-[#828b84] sm:block">
-                  Sales, dues &amp; stock
+                  {t("Sales, dues & stock")}
                 </p>
               </div>
             </div>
             <button
               type="button"
-              aria-label="Refresh all data"
-              title="Refresh"
+              aria-label={t("Refresh all data")}
+              title={t("Refresh")}
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#e2e6df] bg-white text-[#47574b] shadow-sm transition active:scale-95 disabled:opacity-60"
               disabled={dataLoading || salesHistoryLoading || stockLoading}
               onClick={() => void refreshSaleData()}
@@ -1270,6 +1332,26 @@ export default function Home() {
         </header>
 
         <div className="mx-auto max-w-[1440px] px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] pt-4 sm:px-8 sm:pt-8 lg:px-10 lg:pb-12">
+          {!activeCustomer && (activeTab === "sales" || activeTab === "stock") && (
+            <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[#e9ede6] p-1 lg:hidden">
+              {(["sales", "stock"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  aria-current={activeTab === tab ? "page" : undefined}
+                  onClick={() => goToTab(tab)}
+                  className={`min-h-11 rounded-xl text-sm font-semibold transition ${
+                    activeTab === tab
+                      ? "bg-white text-[#285d42] shadow-sm"
+                      : "text-[#5f6c63]"
+                  }`}
+                >
+                  {tab === "sales" ? t("Sales") : t("Stock")}
+                </button>
+              ))}
+            </div>
+          )}
+          <div key={activeCustomer?.id ?? activeTab} className="page-in">
           {activeCustomer ? (
             <CustomerProfilePage
               customer={activeCustomer}
@@ -1286,20 +1368,24 @@ export default function Home() {
           ) : (
             <>
           {activeTab !== "overview" && (
-            <h2 className="text-2xl font-bold tracking-[-0.035em] text-[#1f2f25] sm:text-[32px]">
-              {NAV_ITEMS.find((item) => item.tab === activeTab)?.title}
+            <h2
+              className={`text-2xl font-bold tracking-[-0.035em] text-[#1f2f25] sm:text-[32px] ${
+                activeTab === "sales" || activeTab === "stock" ? "max-lg:sr-only" : ""
+              }`}
+            >
+              {t(NAV_ITEMS.find((item) => item.tab === activeTab)?.title ?? "")}
             </h2>
           )}
 
           {dataError && (
             <div className="mb-4 mt-4 flex flex-col gap-2 rounded-2xl border border-[#f0d9d4] bg-[#fff6f3] px-4 py-3 text-sm text-[#a64836] first:mt-0 sm:flex-row sm:items-center sm:justify-between">
-              <span>{dataError}</span>
+              <span>{t(dataError)}</span>
               <button
                 type="button"
                 className="font-semibold underline underline-offset-2"
                 onClick={() => void refreshCustomers()}
               >
-                {dataStale ? "Retry" : "Refresh"}
+                {dataStale ? t("Retry") : t("Refresh")}
               </button>
             </div>
           )}
@@ -1313,14 +1399,14 @@ export default function Home() {
                 />
                 <div className="relative flex items-center justify-between gap-3">
                   <p className="text-sm font-medium text-white/80">
-                    {businessDate === today() ? "Today's sales" : "Sales on this day"}
+                    {businessDate === today() ? t("Today's sales") : t("Sales on this day")}
                   </p>
                   <label className="relative flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-white/15 px-3 text-xs font-semibold text-white backdrop-blur transition active:scale-95">
                     <Calendar size={14} />
-                    {businessDate === today() ? "Today" : formatBusinessDate(businessDate)}
+                    {businessDate === today() ? t("Today") : formatBusinessDate(businessDate)}
                     <ChevronDown size={14} />
                     <input
-                      aria-label="Choose date"
+                      aria-label={t("Choose date")}
                       className="absolute inset-0 cursor-pointer opacity-0"
                       type="date"
                       value={businessDate}
@@ -1335,15 +1421,22 @@ export default function Home() {
                   {formatMetric(dailySales, dataLoading, dataStale)}
                 </p>
                 <div className="relative mt-5 grid grid-cols-2 gap-3">
-                  <div className="rounded-2xl bg-white/12 px-3.5 py-3 backdrop-blur">
-                    <p className="text-xs font-medium text-white/75">Money received</p>
-                    <p className="mt-1 text-lg font-bold tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => openModal("day-closing")}
+                    className="rounded-2xl bg-white/12 px-3.5 py-3 text-left backdrop-blur transition active:scale-[0.98]"
+                  >
+                    <span className="flex items-center justify-between text-xs font-medium text-white/75">
+                      <span>{t("Money received")}</span>
+                      <ChevronRight size={14} />
+                    </span>
+                    <span className="mt-1 block text-lg font-bold tabular-nums">
                       {formatMetric(dailyCollection, dataLoading, dataStale)}
-                    </p>
-                  </div>
+                    </span>
+                  </button>
                   <div className="rounded-2xl bg-white/12 px-3.5 py-3 backdrop-blur">
                     <p className="truncate text-xs font-medium text-white/75">
-                      {monthLabel} sales
+                      {monthLabel} {t("sales")}
                     </p>
                     <p className="mt-1 text-lg font-bold tabular-nums">
                       {formatMetric(monthlySales, dataLoading, dataStale)}
@@ -1356,7 +1449,7 @@ export default function Home() {
                     onClick={() => setBusinessDate(today())}
                     className="relative mt-3 text-xs font-semibold text-white/85 underline underline-offset-4"
                   >
-                    Back to today
+                    {t("Back to today")}
                   </button>
                 )}
               </div>
@@ -1371,14 +1464,14 @@ export default function Home() {
                     <IndianRupee size={18} />
                   </span>
                   <p className="mt-3 text-xs font-semibold text-[#7a847d]">
-                    Due to collect
+                    {t("Due to collect")}
                   </p>
                   <p className="mt-0.5 truncate text-xl font-bold tracking-[-0.03em] text-red-600 tabular-nums">
                     {formatMetric(dashboardData?.outstanding, dataLoading, dataStale)}
                   </p>
                   <p className="mt-1 text-xs text-[#8a948c]">
                     {dashboardData?.dueCustomerCount != null && !dataStale
-                      ? `${dashboardData.dueCustomerCount} customer${dashboardData.dueCustomerCount === 1 ? "" : "s"}`
+                      ? t(dashboardData.dueCustomerCount === 1 ? "{count} customer" : "{count} customers", { count: dashboardData.dueCustomerCount })
                       : "\u00a0"}
                   </p>
                 </button>
@@ -1387,12 +1480,12 @@ export default function Home() {
                     <Wallet size={18} />
                   </span>
                   <p className="mt-3 text-xs font-semibold text-[#7a847d]">
-                    Advance with us
+                    {t("Advance with us")}
                   </p>
                   <p className="mt-0.5 truncate text-xl font-bold tracking-[-0.03em] text-sky-700 tabular-nums">
                     {formatMetric(dashboardData?.totalAdvance, dataLoading, dataStale)}
                   </p>
-                  <p className="mt-1 text-xs text-[#8a948c]">Extra paid by customers</p>
+                  <p className="mt-1 text-xs text-[#8a948c]">{t("Extra paid by customers")}</p>
                 </div>
               </div>
 
@@ -1403,6 +1496,7 @@ export default function Home() {
                   onManage={() => goToTab("stock")}
                 />
                 <DashboardTransactions
+                  loading={dataLoading && !dashboardData}
                   sales={dashboardData?.recentSales ?? []}
                   payments={dashboardData?.recentPayments ?? []}
                   customers={customers}
@@ -1425,12 +1519,12 @@ export default function Home() {
                   className="h-12 w-full rounded-2xl border border-[#e5e8e1] bg-white pl-10 pr-10 text-sm shadow-[0_1px_2px_rgba(25,45,32,0.04)] outline-none placeholder:text-[#a0a79f] focus:border-[#9ab59e] focus:ring-2 focus:ring-[#e7f0e7]"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search name or phone"
+                  placeholder={t("Search name or phone")}
                 />
                 {query && (
                   <button
                     type="button"
-                    aria-label="Clear search"
+                    aria-label={t("Clear search")}
                     onClick={() => setQuery("")}
                     className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-[#9aa49d] hover:bg-[#f0f3ee]"
                   >
@@ -1444,19 +1538,19 @@ export default function Home() {
                 onClick={() => openModal("customer")}
               >
                 <Plus size={18} />
-                <span className="hidden sm:inline">Add customer</span>
-                <span className="sm:hidden">Add</span>
+                <span className="hidden sm:inline">{t("Add customer")}</span>
+                <span className="sm:hidden">{t("Add")}</span>
               </button>
             </div>
 
             <div className="-mx-4 mt-3 flex gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] sm:mx-0 sm:px-0">
               {(
                 [
-                  ["all", "All", customers.length],
-                  ["due", "Has due", statusCounts.due],
-                  ["advance", "Advance", statusCounts.advance],
-                  ["settled", "Fully paid", statusCounts.settled],
-                  ["no-sales", "No sales yet", statusCounts["no-sales"]],
+                  ["all", t("All"), customers.length],
+                  ["due", t("Has due"), statusCounts.due],
+                  ["advance", t("Advance"), statusCounts.advance],
+                  ["settled", t("Fully paid"), statusCounts.settled],
+                  ["no-sales", t("No sales yet"), statusCounts["no-sales"]],
                 ] as const
               ).map(([value, label, count]) => (
                 <button
@@ -1484,10 +1578,7 @@ export default function Home() {
 
             <div className="mt-3 overflow-hidden rounded-[22px] border border-[#e9ebe6] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
               {dataLoading && customers.length === 0 ? (
-                <div className="flex items-center justify-center gap-2 px-5 py-14 text-sm text-[#7c867e]">
-                  <LoaderCircle size={17} className="animate-spin" />
-                  Loading customers…
-                </div>
+                <SkeletonRows label={t("Loading customers…")} />
               ) : visibleCustomers.length === 0 ? (
                 <div className="flex flex-col items-center px-5 py-14 text-center">
                   <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f1f5ef] text-[#5c8264]">
@@ -1495,13 +1586,13 @@ export default function Home() {
                   </div>
                   <p className="mt-4 text-sm font-semibold text-[#354139]">
                     {query || statusFilter !== "all"
-                      ? "No customers found"
-                      : "No customers yet"}
+                      ? t("No customers found")
+                      : t("No customers yet")}
                   </p>
                   <p className="mt-1 text-sm text-[#8a938c]">
                     {query || statusFilter !== "all"
-                      ? "Try another name or clear the filter."
-                      : "Add your first customer to start."}
+                      ? t("Try another name or clear the filter.")
+                      : t("Add your first customer to start.")}
                   </p>
                   {(query || statusFilter !== "all") && (
                     <button
@@ -1512,7 +1603,7 @@ export default function Home() {
                         setStatusFilter("all");
                       }}
                     >
-                      Clear filter
+                      {t("Clear filter")}
                     </button>
                   )}
                   {!query && statusFilter === "all" && (
@@ -1522,7 +1613,7 @@ export default function Home() {
                       onClick={() => openModal("customer")}
                     >
                       <Plus size={16} />
-                      Add customer
+                      {t("Add customer")}
                     </button>
                   )}
                 </div>
@@ -1533,14 +1624,14 @@ export default function Home() {
                     <table className="w-full min-w-[1120px] border-collapse text-left">
                       <thead className="border-b border-[#eef0eb] bg-[#fbfcfa]">
                         <tr className="text-[11px] font-semibold uppercase tracking-[0.13em] text-[#969e97]">
-                          <th className="px-5 py-3">Customer Name</th>
-                          <th className="px-4 py-3">Contact &amp; Area</th>
-                          <th className="px-4 py-3 text-right">Total bills</th>
-                          <th className="px-4 py-3 text-right">Paid</th>
-                          <th className="px-4 py-3 text-right">Advance</th>
-                          <th className="px-4 py-3 text-right">Due / பாக்கி</th>
-                          <th className="px-4 py-3 text-center">Status</th>
-                          <th className="px-5 py-3 text-right">Actions</th>
+                          <th className="px-5 py-3">{t("Customer Name")}</th>
+                          <th className="px-4 py-3">{t("Contact & Area")}</th>
+                          <th className="px-4 py-3 text-right">{t("Total bills")}</th>
+                          <th className="px-4 py-3 text-right">{t("Paid")}</th>
+                          <th className="px-4 py-3 text-right">{t("Advance")}</th>
+                          <th className="px-4 py-3 text-right">{t("Due / பாக்கி")}</th>
+                          <th className="px-4 py-3 text-center">{t("Status")}</th>
+                          <th className="px-5 py-3 text-right">{t("Actions")}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#eef0eb]">
@@ -1574,7 +1665,7 @@ export default function Home() {
                                       {customer.name}
                                     </span>
                                     <span className="mt-0.5 flex items-center gap-1 text-xs text-[#8e9891]">
-                                      Joined {formatDate(customer.created_at)}
+                                      {t("Joined")} {formatDate(customer.created_at)}
                                     </span>
                                   </div>
                                 </div>
@@ -1582,11 +1673,11 @@ export default function Home() {
                               <td className="px-4 py-4">
                                 <span className="block text-sm text-[#59685d]">
                                   {customer.phone || (
-                                    <span className="italic text-[#a4aca6]">No phone</span>
+                                    <span className="italic text-[#a4aca6]">{t("No phone")}</span>
                                   )}
                                 </span>
                                 <span className="mt-0.5 block max-w-[200px] truncate text-xs text-[#929a93]">
-                                  {customer.address || "Area not provided"}
+                                  {customer.address || t("Area not provided")}
                                 </span>
                               </td>
                               <td className="px-4 py-4 text-right text-sm text-[#59685d]">
@@ -1620,19 +1711,19 @@ export default function Home() {
                               <td className="px-4 py-4 text-center">
                                 {hasDue ? (
                                   <span className="inline-block rounded-full bg-red-50 px-2 py-0.5 text-xs font-semibold text-red-700">
-                                    Due
+                                    {t("Due")}
                                   </span>
                                 ) : hasAdvance ? (
                                   <span className="inline-block rounded-full bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-700">
-                                    Advance
+                                    {t("Advance")}
                                   </span>
                                 ) : isSettled ? (
                                   <span className="inline-block rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800">
-                                    Paid
+                                    {t("Paid")}
                                   </span>
                                 ) : (
                                   <span className="inline-block rounded-full bg-[#edf0eb] px-2 py-0.5 text-xs font-medium text-[#717d74]">
-                                    No Sales
+                                    {t("No Sales")}
                                   </span>
                                 )}
                               </td>
@@ -1684,7 +1775,7 @@ export default function Home() {
                                 {customer.name}
                               </span>
                               <span className="mt-0.5 block truncate text-xs text-[#86918a]">
-                                {[customer.phone, customer.address].filter(Boolean).join(" · ") || "No phone"}
+                                {[customer.phone, customer.address].filter(Boolean).join(" · ") || t("No phone")}
                               </span>
                             </span>
                             <span className="shrink-0 text-right">
@@ -1694,7 +1785,7 @@ export default function Home() {
                                     {formatMoney(customer.pending_balance as number)}
                                   </span>
                                   <span className="block text-[11px] font-semibold uppercase tracking-wide text-red-400">
-                                    Due
+                                    {t("Due")}
                                   </span>
                                 </>
                               ) : hasAdvance ? (
@@ -1703,7 +1794,7 @@ export default function Home() {
                                     {formatMoney(customer.advance_balance as number)}
                                   </span>
                                   <span className="block text-[11px] font-semibold uppercase tracking-wide text-sky-500">
-                                    Advance
+                                    {t("Advance")}
                                   </span>
                                 </>
                               ) : (
@@ -1714,7 +1805,7 @@ export default function Home() {
                                       : "bg-[#f0f3ee] text-[#7a857d]"
                                   }`}
                                 >
-                                  {isSettled ? "Paid" : "New"}
+                                  {isSettled ? t("Paid") : t("New")}
                                 </span>
                               )}
                             </span>
@@ -1728,8 +1819,8 @@ export default function Home() {
               <div className="flex items-center justify-between border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
                 <span>
                   {dataStale
-                    ? `${visibleCustomers.length} customers (old data, refresh to update)`
-                    : `${visibleCustomers.length} of ${customers.length} customers`}
+                    ? t("{count} customers (old data, refresh to update)", { count: visibleCustomers.length })
+                    : t("{shown} of {total} customers", { shown: visibleCustomers.length, total: customers.length })}
                 </span>
                 {dataLoading && (
                   <LoaderCircle size={14} className="animate-spin text-[#78927d]" />
@@ -1780,7 +1871,7 @@ export default function Home() {
                     size={15}
                     className={salesHistoryLoading ? "animate-spin" : ""}
                   />
-                  Refresh
+                  {t("Refresh")}
                 </button>
                 <button
                   type="button"
@@ -1788,14 +1879,14 @@ export default function Home() {
                   onClick={() => openModal("sale")}
                 >
                   <Plus size={16} />
-                  New sale
+                  {t("New sale")}
                 </button>
               </div>
 
               <p className="flex flex-wrap items-center gap-x-2 text-xs text-[#7a847d]">
                 {showAllSales
-                  ? "Showing all sales."
-                  : `Showing sales and totals of the last ${RECENT_SALES_DAYS} days.`}
+                  ? t("Showing all sales.")
+                  : t("Showing sales and totals of the last {days} days.", { days: RECENT_SALES_DAYS })}
                 <button
                   type="button"
                   className="font-semibold text-[#285d42] underline underline-offset-4 disabled:opacity-50"
@@ -1803,8 +1894,8 @@ export default function Home() {
                   onClick={() => setShowAllSales((current) => !current)}
                 >
                   {showAllSales
-                    ? `Last ${RECENT_SALES_DAYS} days only`
-                    : "Show all sales"}
+                    ? t("Last {days} days only", { days: RECENT_SALES_DAYS })
+                    : t("Show all sales")}
                 </button>
               </p>
 
@@ -1823,6 +1914,7 @@ export default function Home() {
 
             </>
           )}
+          </div>
 
           <footer className="mt-8 hidden flex-col gap-2 lg:flex border-t border-[#e7eae4] pt-5 text-xs text-[#929a93] sm:flex-row sm:items-center sm:justify-between">
             <span>Simple books. Strong roots.</span>
@@ -1842,7 +1934,7 @@ export default function Home() {
           <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#6fcf8f] text-[#123020]">
             <Check size={13} strokeWidth={3} />
           </span>
-          <span className="flex-1 leading-5">{successMessage}</span>
+          <span className="flex-1 leading-5">{t(successMessage)}</span>
           {successMessage === SALE_SAVED &&
             savedSale &&
             (savedSaleWhatsAppUrl ? (
@@ -1853,7 +1945,7 @@ export default function Home() {
                 className="-my-2 inline-flex min-h-10 items-center gap-1.5 rounded-full bg-[#25a35a] px-3.5 text-xs font-bold text-white"
               >
                 <MessageCircle size={15} />
-                Send bill
+                {t("Send bill")}
               </a>
             ) : (
               <button
@@ -1861,12 +1953,12 @@ export default function Home() {
                 className="-my-2 min-h-10 rounded-full bg-white/15 px-3.5 text-xs font-bold text-white"
                 onClick={() => openSaleModal("receipt", savedSale)}
               >
-                View bill
+                {t("View bill")}
               </button>
             ))}
           <button
             type="button"
-            aria-label="Dismiss notification"
+            aria-label={t("Dismiss notification")}
             className="-m-1 p-1 text-white/70"
             onClick={() => setSuccessMessage("")}
           >
@@ -1887,7 +1979,7 @@ export default function Home() {
                   <div key="new-sale" className="flex justify-center">
                     <button
                       type="button"
-                      aria-label="Record a new sale"
+                      aria-label={t("Record a new sale")}
                       onClick={() =>
                         openModal("sale", activeCustomer ?? undefined)
                       }
@@ -1899,7 +1991,11 @@ export default function Home() {
                 );
               }
               const Icon = item.icon;
-              const active = activeTab === item.tab && !activeCustomer;
+              const active =
+                !activeCustomer &&
+                (activeTab === item.tab ||
+                  // Stock is a tab inside Sales on phones.
+                  (item.tab === "sales" && activeTab === "stock"));
               return (
                 <button
                   key={item.tab}
@@ -1917,7 +2013,7 @@ export default function Home() {
                   >
                     <Icon size={20} strokeWidth={active ? 2.2 : 1.8} />
                   </span>
-                  {item.short}
+                  {t(item.short)}
                 </button>
               );
             },
@@ -1933,21 +2029,21 @@ export default function Home() {
           onType={() => {
             formDirty.current = true;
           }}
-          maxWidth={modal === "customer-details" ? "max-w-2xl" : "max-w-lg"}
+          maxWidth="max-w-lg"
         >
           {modal === "customer" && (
             <form onSubmit={handleNewCustomer} className="space-y-4">
-              <Field label="Customer name" required>
+              <Field label={t("Customer name")} required>
                 <input
                   className={inputClass}
                   name="name"
                   autoFocus
                   required
                   maxLength={120}
-                  placeholder="e.g. Lakshmi Stores"
+                  placeholder={t("e.g. Lakshmi Stores")}
                 />
               </Field>
-              <Field label="Phone number">
+              <Field label={t("Phone number")}>
                 <input
                   className={inputClass}
                   name="phone"
@@ -1957,30 +2053,30 @@ export default function Home() {
                   minLength={10}
                   maxLength={10}
                   required
-                  title="Enter a 10-digit phone number."
+                  title={t("Enter a 10-digit phone number.")}
                   placeholder="9876543210"
                 />
               </Field>
-              <Field label="Address">
+              <Field label={t("Address")}>
                 <input
                   className={inputClass}
                   name="address"
                   maxLength={240}
-                  placeholder="Area, town, or village"
+                  placeholder={t("Area, town, or village")}
                 />
               </Field>
               <FormError message={formError} />
               <ModalActions
                 onCancel={closeModal}
                 saving={saving}
-                submitLabel="Add customer"
+                submitLabel={t("Add customer")}
               />
             </form>
           )}
 
           {modal === "edit-customer" && selectedCustomer && (
             <form onSubmit={handleEditCustomer} className="space-y-4">
-              <Field label="Customer name" required>
+              <Field label={t("Customer name")} required>
                 <input
                   className={inputClass}
                   name="name"
@@ -1988,10 +2084,10 @@ export default function Home() {
                   autoFocus
                   required
                   maxLength={120}
-                  placeholder="e.g. Lakshmi Stores"
+                  placeholder={t("e.g. Lakshmi Stores")}
                 />
               </Field>
-              <Field label="Phone number">
+              <Field label={t("Phone number")}>
                 <input
                   className={inputClass}
                   name="phone"
@@ -2001,41 +2097,31 @@ export default function Home() {
                   pattern="[0-9]{10}"
                   minLength={10}
                   maxLength={10}
-                  title="Enter a 10-digit phone number."
-                  placeholder="9876543210 (optional)"
+                  title={t("Enter a 10-digit phone number.")}
+                  placeholder={t("9876543210 (optional)")}
                 />
               </Field>
-              <Field label="Address">
+              <Field label={t("Address")}>
                 <input
                   className={inputClass}
                   name="address"
                   defaultValue={selectedCustomer.address ?? ""}
                   maxLength={240}
-                  placeholder="Area, town, or village (optional)"
+                  placeholder={t("Area, town, or village (optional)")}
                 />
               </Field>
               <FormError message={formError} />
               <ModalActions
                 onCancel={closeModal}
                 saving={saving}
-                submitLabel="Save changes"
+                submitLabel={t("Save changes")}
               />
             </form>
           )}
 
-          {modal === "customer-details" && selectedCustomer && (
-            <CustomerDetailsView
-              customer={selectedCustomer}
-              entries={ledger}
-              loading={ledgerLoading}
-              error={formError}
-              onReceivePayment={() => openModal("payment", selectedCustomer)}
-              onEditCustomer={() => openModal("edit-customer", selectedCustomer)}
-            />
-          )}
-
           {modal === "sale" && (
             <SaleForm
+              shop={shop}
               customers={customers}
               initialCustomerId={selectedCustomer?.id}
               forcedCustomerId={saleFormCustomerId}
@@ -2048,13 +2134,14 @@ export default function Home() {
 
           {modal === "edit-sale" && selectedSale && (
             <SaleForm
+              shop={shop}
               customers={customers}
               sale={selectedSale}
               saving={saving}
               error={formError}
               onSubmit={handleEditSale}
               onCancel={closeModal}
-              submitLabel="Save changes"
+              submitLabel={t("Save changes")}
             />
           )}
 
@@ -2062,36 +2149,34 @@ export default function Home() {
             <form onSubmit={handleCancelSale} className="space-y-4">
               <div className="rounded-xl border border-[#f0d9d4] bg-[#fff8f5] p-4">
                 <p className="text-sm font-semibold text-[#8f4030]">
-                  Cancel this sale?
+                  {t("Cancel this sale?")}
                 </p>
                 <p className="mt-1 text-xs leading-5 text-[#9a6a60]">
-                  The sale will be marked cancelled and removed from customer
-                  balances and stock calculations. This cannot be undone from
-                  the app.
+                  {t("The sale will be marked cancelled and removed from customer balances and stock calculations. This cannot be undone from the app.")}
                 </p>
                 <div className="mt-3 space-y-1 border-t border-[#f0d9d4] pt-3 text-xs text-[#7d5a52]">
                   <div className="flex justify-between gap-3">
-                    <span>Customer</span>
+                    <span>{t("Customer")}</span>
                     <span className="font-semibold text-[#5e3f38]">
                       {customers.find(
                         (customer) => customer.id === selectedSale.customer_id,
-                      )?.name ?? "Customer"}
+                      )?.name ?? t("Customer")}
                     </span>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <span>Date</span>
+                    <span>{t("Date")}</span>
                     <span className="font-semibold text-[#5e3f38]">
                       {formatDate(selectedSale.sale_date)}
                     </span>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <span>Items</span>
+                    <span>{t("Items")}</span>
                     <span className="font-semibold text-[#5e3f38]">
                       {saleItemsLabel(selectedSale)}
                     </span>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <span>Total</span>
+                    <span>{t("Total")}</span>
                     <span className="font-semibold text-[#5e3f38]">
                       {formatMoney(Number(selectedSale.total_amount))}
                     </span>
@@ -2107,24 +2192,24 @@ export default function Home() {
                       Number(selectedSale.amount_paid) +
                         Number(selectedSale.overpaid_amount),
                     )}{" "}
-                    was received on this sale. Where is it now?
+                    {t("was received on this sale. Where is it now?")}
                   </legend>
                   <label className="flex min-h-11 items-center gap-3 text-sm text-[#2f3f33]">
                     <input type="radio" name="cashAction" value="refunded" required />
-                    Returned to the customer
+                    {t("Returned to the customer")}
                   </label>
                   <label className="flex min-h-11 items-center gap-3 text-sm text-[#2f3f33]">
                     <input type="radio" name="cashAction" value="keep" required />
-                    Still with us (use it for their due or as advance)
+                    {t("Still with us (use it for their due or as advance)")}
                   </label>
                 </fieldset>
               )}
-              <Field label="Cancellation reason (optional)">
+              <Field label={t("Cancellation reason (optional)")}>
                 <textarea
                   className={`${inputClass} min-h-20 resize-y`}
                   name="reason"
                   maxLength={300}
-                  placeholder="e.g. Wrong packet size or customer returned the sale"
+                  placeholder={t("e.g. Wrong packet size or customer returned the sale")}
                 />
               </Field>
               <FormError message={formError} />
@@ -2135,7 +2220,7 @@ export default function Home() {
                   onClick={closeModal}
                   disabled={saving}
                 >
-                  Keep sale
+                  {t("Keep sale")}
                 </button>
                 <button
                   type="submit"
@@ -2147,7 +2232,7 @@ export default function Home() {
                   ) : (
                     <Ban size={16} />
                   )}
-                  {saving ? "Cancelling…" : "Cancel sale"}
+                  {saving ? t("Cancelling…") : t("Cancel sale")}
                 </button>
               </div>
             </form>
@@ -2166,6 +2251,7 @@ export default function Home() {
 
           {modal === "payment" && (
             <PaymentForm
+              shop={shop}
               customers={customers}
               saving={saving}
               error={formError}
@@ -2206,6 +2292,40 @@ export default function Home() {
             />
           )}
 
+          {modal === "day-closing" && <DayClosingView initialDate={businessDate} />}
+
+          {modal === "shop-settings" && (
+            <form onSubmit={handleShopSettings} className="space-y-4">
+              <p className="rounded-2xl bg-[#f4f8f3] px-4 py-3 text-sm leading-5 text-[#4d5d52]">
+                {t("Payment QR codes send money to this UPI ID. Check it carefully.")}
+              </p>
+              <Field label="UPI ID" required>
+                <input
+                  className={inputClass}
+                  name="upiId"
+                  defaultValue={shop?.upi_id ?? ""}
+                  required
+                  maxLength={160}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="name@bank"
+                />
+              </Field>
+              <Field label={t("Name on the bank account")} required>
+                <input
+                  className={inputClass}
+                  name="upiName"
+                  defaultValue={shop?.upi_name ?? ""}
+                  required
+                  maxLength={80}
+                />
+              </Field>
+              <FormError message={formError} />
+              <ModalActions onCancel={closeModal} saving={saving} submitLabel={t("Save")} />
+            </form>
+          )}
+
           {modal === "stock" && (
             <StockForm
               saving={saving}
@@ -2216,274 +2336,6 @@ export default function Home() {
           )}
         </Modal>
       )}
-    </div>
-  );
-}
-
-function CustomerDetailsView({
-  customer,
-  entries,
-  loading,
-  error,
-  onReceivePayment,
-  onEditCustomer,
-}: {
-  customer: Customer;
-  entries: LedgerEntry[];
-  loading: boolean;
-  error: string;
-  onReceivePayment: () => void;
-  onEditCustomer: () => void;
-}) {
-  const whatsappPhone = safeWhatsAppPhone(customer.phone);
-  const whatsappMessage = `Hello ${customer.name}, your pending balance for Karumbu Sakkarai is ${formatOptionalMoney(customer.pending_balance)}. Please let us know when convenient. Thank you.`;
-  const whatsappHref =
-    whatsappPhone && (customer.pending_balance ?? 0) > 0
-      ? `https://wa.me/${whatsappPhone}?text=${encodeURIComponent(whatsappMessage)}`
-      : null;
-
-  const salesEntries = entries.filter((e) => e.kind === "sale");
-  const paymentEntries = entries.filter((e) => e.kind === "payment");
-  const hasAdvance =
-    customer.advance_balance !== null && customer.advance_balance > 0;
-
-  return (
-    <div className="space-y-5">
-      {/* Profile Header */}
-      <div className="rounded-2xl border border-[#e8ece5] bg-[#f8faf7] p-4 sm:p-5">
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-          <div className="flex items-start gap-3">
-            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#285d42] text-lg font-bold text-white shadow-sm">
-              {customer.name.trim().charAt(0).toUpperCase()}
-            </span>
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-semibold text-[#25372c]">
-                  {customer.name}
-                </h3>
-                {customer.pending_balance !== null && customer.pending_balance > 0 ? (
-                  <span className="rounded-md bg-red-100 px-2 py-0.5 text-xs font-semibold text-red-700">
-                    Due Pending
-                  </span>
-                ) : hasAdvance ? (
-                  <span className="rounded-md bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-700">
-                    Advance {formatMoney(customer.advance_balance as number)}
-                  </span>
-                ) : customer.total_billed !== null && customer.total_billed > 0 && customer.pending_balance === 0 ? (
-                  <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">
-                    Fully Paid
-                  </span>
-                ) : (
-                  <span className="rounded-md bg-[#edf0eb] px-2 py-0.5 text-xs font-medium text-[#647167]">
-                    No Sales
-                  </span>
-                )}
-              </div>
-              <div className="mt-2 space-y-1 text-xs text-[#606d63]">
-                {customer.phone ? (
-                  <p className="flex items-center gap-1.5 font-medium">
-                    <Phone size={13} className="text-[#89978c]" />
-                    {customer.phone}
-                  </p>
-                ) : (
-                  <p className="flex items-center gap-1.5 italic text-[#9aa49d]">
-                    <Phone size={13} className="text-[#aab3ac]" />
-                    No phone number added
-                  </p>
-                )}
-                {customer.address ? (
-                  <p className="flex items-center gap-1.5">
-                    <MapPin size={13} className="text-[#89978c]" />
-                    {customer.address}
-                  </p>
-                ) : (
-                  <p className="flex items-center gap-1.5 italic text-[#9aa49d]">
-                    <MapPin size={13} className="text-[#aab3ac]" />
-                    No address provided
-                  </p>
-                )}
-                <p className="flex items-center gap-1.5 text-xs text-[#8e9891]">
-                  <Calendar size={13} className="text-[#a0aaa2]" />
-                  Joined on {formatDate(customer.created_at)}
-                </p>
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onEditCustomer}
-            className={`${secondaryButton} !h-8 !px-3 text-xs`}
-          >
-            <Edit size={13} />
-            Edit Profile
-          </button>
-        </div>
-
-        {/* Financial Summary */}
-        <div className="mt-4 grid grid-cols-2 gap-2 border-t border-[#e2e7e0] pt-3 text-center sm:grid-cols-4 sm:gap-3">
-          <div className="rounded-xl bg-white p-2.5 shadow-sm">
-            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Total bills
-            </span>
-            <span className="mt-1 block text-sm font-semibold text-[#25372c]">
-              {formatOptionalMoney(customer.total_billed)}
-            </span>
-          </div>
-          <div className="rounded-xl bg-white p-2.5 shadow-sm">
-            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Total paid
-            </span>
-            <span className="mt-1 block text-sm font-semibold text-[#285d42]">
-              {formatOptionalMoney(customer.total_paid)}
-            </span>
-          </div>
-          <div className="rounded-xl bg-white p-2.5 shadow-sm">
-            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Due now
-            </span>
-            <span
-              className={`mt-1 block text-sm font-bold ${
-                customer.pending_balance !== null && customer.pending_balance > 0
-                  ? "text-red-600"
-                  : "text-emerald-700"
-              }`}
-            >
-              {formatOptionalMoney(customer.pending_balance)}
-            </span>
-          </div>
-          <div className="rounded-xl bg-white p-2.5 shadow-sm">
-            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#79857c]">
-              Advance
-            </span>
-            <span
-              className={`mt-1 block text-sm font-bold ${
-                hasAdvance ? "text-sky-700" : "text-[#8b938d]"
-              }`}
-            >
-              {hasAdvance
-                ? formatMoney(customer.advance_balance as number)
-                : formatOptionalMoney(customer.advance_balance)}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Action shortcuts */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          className={primaryButton}
-          disabled={customer.pending_balance === null}
-          onClick={onReceivePayment}
-        >
-          <Banknote size={16} />
-          Receive Payment / Advance
-        </button>
-        {whatsappHref ? (
-          <a
-            className={`${secondaryButton} text-[#28734b]`}
-            href={whatsappHref}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <MessageCircle size={16} />
-            WhatsApp Reminder
-          </a>
-        ) : (
-          <button
-            type="button"
-            className={secondaryButton}
-            disabled
-            title="A 10-digit phone number is required to send a WhatsApp reminder."
-          >
-            <MessageCircle size={16} />
-            WhatsApp Unavailable
-          </button>
-        )}
-      </div>
-
-      <FormError message={error} />
-
-      {/* Transaction History Tabs / Preview */}
-      <div>
-        <div className="mb-2.5 flex items-center justify-between">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#68766c]">
-            History ({entries.length})
-          </h4>
-          <span className="text-xs text-[#8e9891]">
-            {salesEntries.length} sales · {paymentEntries.length} payments
-          </span>
-        </div>
-
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-[#e0e5dd] py-10 text-sm text-[#7c867e]">
-            <LoaderCircle size={17} className="animate-spin" />
-            Loading history…
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[#dfe5dc] py-8 text-center">
-            <ShoppingBag className="mx-auto text-[#8ca18d]" size={22} />
-            <p className="mt-2 text-sm font-semibold text-[#405046]">Nothing here yet</p>
-          </div>
-        ) : (
-          <div className="max-h-[300px] overflow-auto rounded-xl border border-[#e8ece5] bg-white">
-            <table className="w-full min-w-[520px] text-left text-xs">
-              <thead className="sticky top-0 border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
-                <tr>
-                  <th className="px-3.5 py-2.5">Date</th>
-                  <th className="px-3 py-2.5">Details</th>
-                  <th className="px-3 py-2.5 text-right">Bill</th>
-                  <th className="px-3 py-2.5 text-right">Paid</th>
-                  <th className="px-3.5 py-2.5 text-right">Balance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#eef0eb]">
-                {entries.map((entry) => (
-                  <tr key={`${entry.kind}-${entry.id}`} className="hover:bg-[#fafbf9]">
-                    <td className="whitespace-nowrap px-3.5 py-2.5 font-medium text-[#657368]">
-                      {formatDate(entry.date)}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <span className="font-semibold text-[#2f3f33]">
-                        {entry.description}
-                      </span>
-                      {entry.kind === "sale" && (
-                        <span className="block text-[11px] text-[#88948a]">
-                          {entry.sale_unit === "bulk"
-                            ? `${entry.sale_quantity} kg @ ${formatMoney(entry.rate_per_unit)}`
-                            : `${entry.sale_quantity} × ${entry.sale_unit} @ ${formatMoney(entry.rate_per_unit)}`}
-                        </span>
-                      )}
-                      {entry.kind === "sale" && ledgerAdvanceNote(entry) && (
-                        <span className="block text-[11px] font-medium text-sky-700">
-                          {ledgerAdvanceNote(entry)}
-                        </span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 text-right text-[#4d5c50]">
-                      {entry.debit ? formatMoney(entry.debit) : "—"}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 text-right text-[#285d42]">
-                      {entry.credit ? formatMoney(entry.credit) : "—"}
-                    </td>
-                    <td
-                      className={`whitespace-nowrap px-3.5 py-2.5 text-right font-semibold ${
-                        entry.balance > 0
-                          ? "text-red-600"
-                          : entry.balance < 0
-                            ? "text-sky-700"
-                            : "text-[#48564c]"
-                      }`}
-                    >
-                      {formatSignedBalance(entry.balance)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
     </div>
   );
 }
@@ -2518,6 +2370,25 @@ function formatStockQty(value: number, isBulk: boolean) {
   return new Intl.NumberFormat("en-IN", {
     maximumFractionDigits: isBulk ? 3 : 0,
   }).format(value);
+}
+
+/** Grey rows in the shape of a list, shown while it loads. */
+function SkeletonRows({ label, rows = 5 }: { label: string; rows?: number }) {
+  return (
+    <div role="status" className="divide-y divide-[#eef0eb]">
+      <span className="sr-only">{label}</span>
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index} className="skeleton flex items-center gap-3 px-4 py-4">
+          <span className="h-10 w-10 shrink-0 rounded-full bg-[#5c6f61]" />
+          <span className="flex-1 space-y-2">
+            <span className="block h-3 w-2/5 rounded bg-[#5c6f61]" />
+            <span className="block h-2.5 w-3/5 rounded bg-[#5c6f61]" />
+          </span>
+          <span className="h-3.5 w-14 shrink-0 rounded bg-[#5c6f61]" />
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function StockStat({
@@ -2577,9 +2448,8 @@ function StockPage({
 }) {
   if (!data && loading) {
     return (
-      <div className="mt-8 flex items-center justify-center gap-2 rounded-2xl border border-[#e9ebe6] bg-white py-16 text-sm text-[#7c867e]">
-        <LoaderCircle size={18} className="animate-spin" />
-        Loading stock details…
+      <div className="mt-4 rounded-2xl border border-[#e9ebe6] bg-white lg:mt-8">
+        <SkeletonRows label={t("Loading stock details…")} />
       </div>
     );
   }
@@ -2590,12 +2460,12 @@ function StockPage({
   const lowStock = packetsInHand <= 0;
 
   return (
-    <section className="mt-8 space-y-5">
+    <section className="mt-4 space-y-5 lg:mt-8">
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-lg font-semibold tracking-[-0.025em]">
-              Packet Stock
+              {t("Packet Stock")}
             </h3>
             {data && (
               <span
@@ -2605,12 +2475,12 @@ function StockPage({
                     : "bg-[#e9eee8] text-[#607165]"
                 }`}
               >
-                {lowStock ? "Stock empty" : "In stock"}
+                {lowStock ? t("Stock empty") : t("In stock")}
               </span>
             )}
           </div>
           <p className="mt-1 text-sm text-[#838c85]">
-            What came in, what was sold, what is left.
+            {t("What came in, what was sold, what is left.")}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -2621,7 +2491,7 @@ function StockPage({
             disabled={loading}
           >
             <RefreshCw size={16} className={loading ? "animate-spin" : ""} />
-            Refresh
+            {t("Refresh")}
           </button>
           <button
             type="button"
@@ -2630,7 +2500,7 @@ function StockPage({
             disabled={data ? !data.available : false}
           >
             <PackagePlus size={16} />
-            Add Stock
+            {t("Add Stock")}
           </button>
         </div>
       </div>
@@ -2658,40 +2528,37 @@ function StockPage({
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StockStat
-          label="Packets In Hand"
-          value={`${formatStockQty(packetsInHand, false)} packets`}
+          label={t("Packets In Hand")}
+          value={`${formatStockQty(packetsInHand, false)} ${t("packets")}`}
           detail={
             units
-              ? `500g: ${formatStockQty(units["500g"].remaining, false)} · 1kg: ${formatStockQty(units["1kg"].remaining, false)} · Bulk: ${formatStockQty(units.bulk.remaining, true)} kg`
-              : "Unavailable"
+              ? `500g: ${formatStockQty(units["500g"].remaining, false)} · 1kg: ${formatStockQty(units["1kg"].remaining, false)} · ${t("Loose")}: ${formatStockQty(units.bulk.remaining, true)} kg`
+              : t("Unavailable")
           }
           icon={<Boxes size={16} />}
           tone={lowStock ? "red" : "green"}
         />
         <StockStat
-          label="Total Stocked"
-          value={`${formatStockQty(data?.totalStockedPackets ?? 0, false)} packets`}
-          detail="All stock added so far"
+          label={t("Total Stocked")}
+          value={`${formatStockQty(data?.totalStockedPackets ?? 0, false)} ${t("packets")}`}
+          detail={t("All stock added so far")}
           icon={<PackagePlus size={16} />}
           tone="amber"
         />
         <StockStat
-          label="Total Sold"
-          value={`${formatStockQty(data?.totalSoldPackets ?? 0, false)} packets`}
-          detail="All sold so far"
+          label={t("Total Sold")}
+          value={`${formatStockQty(data?.totalSoldPackets ?? 0, false)} ${t("packets")}`}
+          detail={t("All sold so far")}
           icon={<ShoppingBag size={16} />}
           tone="neutral"
         />
         <StockStat
-          label="Last Stock Update"
+          label={t("Last Stock Update")}
           value={lastEntry ? formatDate(lastEntry.added_on) : "—"}
           detail={
             lastEntry
-              ? `${formatStockQty(
-                  Number(lastEntry.quantity),
-                  lastEntry.stock_unit === "bulk",
-                )} ${STOCK_UNIT_META[lastEntry.stock_unit].unitLabel} added`
-              : "No stock update yet"
+              ? t("{quantity} {unit} added", { quantity: formatStockQty(Number(lastEntry.quantity), lastEntry.stock_unit === "bulk"), unit: t(STOCK_UNIT_META[lastEntry.stock_unit].unitLabel) })
+              : t("No stock update yet")
           }
           icon={<Calendar size={16} />}
           tone="neutral"
@@ -2721,12 +2588,12 @@ function StockPage({
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <p className="text-sm font-semibold text-[#29382e]">
-                    {meta.label}
+                    {t(meta.label)}
                   </p>
                   <p className="mt-0.5 text-xs text-[#8e9891]">
                     {lastUnitEntry
-                      ? `Last updated ${formatDate(lastUnitEntry.added_on)}`
-                      : "No stock added yet"}
+                      ? t("Last updated {date}", { date: formatDate(lastUnitEntry.added_on) })
+                      : t("No stock added yet")}
                   </p>
                 </div>
                 <span
@@ -2736,7 +2603,7 @@ function StockPage({
                       : "bg-emerald-50 text-emerald-800"
                   }`}
                 >
-                  {empty ? "Empty" : "Available"}
+                  {empty ? t("Empty") : t("Available")}
                 </span>
               </div>
 
@@ -2749,14 +2616,14 @@ function StockPage({
                   {formatStockQty(remaining, meta.isBulk)}
                 </span>
                 <span className="pb-1 text-xs font-medium text-[#87928a]">
-                  {meta.unitLabel} left
+                  {t(meta.unitLabel)} {t("left")}
                 </span>
               </div>
 
               <div className="mt-3">
                 <div className="flex items-center justify-between text-[11px] font-medium text-[#8b958d]">
-                  <span>Sold {formatStockQty(sold, meta.isBulk)}</span>
-                  <span>{soldPercent}% of stock</span>
+                  <span>{t("Sold")} {formatStockQty(sold, meta.isBulk)}</span>
+                  <span>{soldPercent}{t("% of stock")}</span>
                 </div>
                 <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-[#edf1ea]">
                   <div
@@ -2775,32 +2642,26 @@ function StockPage({
               <div className="mt-4 grid grid-cols-2 gap-2 border-t border-[#eef0eb] pt-3 text-xs">
                 <div>
                   <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-                    Total stocked
+                    {t("Total stocked")}
                   </span>
                   <span className="mt-0.5 block font-semibold text-[#405046]">
-                    {formatStockQty(added, meta.isBulk)} {meta.unitLabel}
+                    {formatStockQty(added, meta.isBulk)} {t(meta.unitLabel)}
                   </span>
                 </div>
                 <div>
                   <span className="block text-[11px] uppercase tracking-wider text-[#99a29b]">
-                    Sold
+                    {t("Sold")}
                   </span>
                   <span className="mt-0.5 block font-semibold text-[#405046]">
-                    {formatStockQty(sold, meta.isBulk)} {meta.unitLabel}
+                    {formatStockQty(sold, meta.isBulk)} {t(meta.unitLabel)}
                   </span>
                 </div>
               </div>
 
               <p className="mt-3 rounded-lg bg-[#f7faf5] px-2.5 py-2 text-xs leading-4 text-[#6f7d72]">
                 {lastUnitEntry
-                  ? `Last added ${formatStockQty(
-                      Number(lastUnitEntry.quantity),
-                      meta.isBulk,
-                    )} ${meta.unitLabel} · ${formatStockQty(
-                      soldSince,
-                      meta.isBulk,
-                    )} sold after that`
-                  : "No stock added yet."}
+                  ? t("Last added {quantity} {unit} · {sold} sold after that", { quantity: formatStockQty(Number(lastUnitEntry.quantity), meta.isBulk), unit: t(meta.unitLabel), sold: formatStockQty(soldSince, meta.isBulk) })
+                  : t("No stock added yet.")}
               </p>
             </div>
           );
@@ -2811,14 +2672,14 @@ function StockPage({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef0eb] px-5 py-4">
           <div>
             <h3 className="text-sm font-semibold tracking-[-0.02em] text-[#29382e]">
-              Stock Update History
+              {t("Stock Update History")}
             </h3>
             <p className="mt-0.5 text-xs text-[#8d968e]">
-              Each time stock was added.
+              {t("Each time stock was added.")}
             </p>
           </div>
           <span className="rounded-full bg-[#edf2eb] px-2.5 py-1 text-xs font-semibold text-[#52685a]">
-            {data?.entries.length ?? 0} updates
+            {data?.entries.length ?? 0} {t("updates")}
           </span>
         </div>
 
@@ -2826,10 +2687,10 @@ function StockPage({
           <div className="px-5 py-12 text-center">
             <PackagePlus className="mx-auto text-[#8ca18d]" size={24} />
             <p className="mt-2 text-sm font-semibold text-[#405046]">
-              No stock updates yet
+              {t("No stock updates yet")}
             </p>
             <p className="mt-1 text-xs text-[#8a938c]">
-              Add your first stock entry to start tracking packets in hand.
+              {t("Add your first stock entry to start tracking packets in hand.")}
             </p>
             <button
               type="button"
@@ -2838,7 +2699,7 @@ function StockPage({
               disabled={data ? !data.available : false}
             >
               <PackagePlus size={16} />
-              Add Stock
+              {t("Add Stock")}
             </button>
           </div>
         ) : (
@@ -2852,7 +2713,7 @@ function StockPage({
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="rounded-full bg-[#eef2eb] px-2 py-0.5 text-xs font-semibold text-[#5f6f64]">
-                        {meta.shortLabel}
+                        {t(meta.shortLabel)}
                       </span>
                       <span className="text-xs font-medium text-[#657368]">
                         {formatDate(entry.added_on)}
@@ -2864,13 +2725,13 @@ function StockPage({
                   </div>
                   <div className="shrink-0 text-right">
                     <p className="text-sm font-bold text-[#2f3f33]">
-                      +{formatStockQty(Number(entry.quantity), meta.isBulk)} {meta.unitLabel}
+                      +{formatStockQty(Number(entry.quantity), meta.isBulk)} {t(meta.unitLabel)}
                     </p>
                     <p className="mt-0.5 text-xs text-[#59685d]">
-                      {formatStockQty(soldSince, meta.isBulk)} {meta.unitLabel} sold since
+                      {formatStockQty(soldSince, meta.isBulk)} {t(meta.unitLabel)} {t("sold since")}
                     </p>
                     <DeleteButton
-                      label="Delete stock entry"
+                      label={t("Delete stock entry")}
                       onClick={() => onDeleteEntry(entry)}
                     />
                   </div>
@@ -2882,12 +2743,12 @@ function StockPage({
             <table className="w-full min-w-[680px] text-left text-xs">
               <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
                 <tr>
-                  <th className="px-5 py-2.5">Date</th>
-                  <th className="px-4 py-2.5">Packet size</th>
-                  <th className="px-4 py-2.5 text-right">Stock added</th>
-                  <th className="px-4 py-2.5 text-right">Sold since</th>
-                  <th className="px-4 py-2.5">Note</th>
-                  <th className="px-5 py-2.5 text-right">Updated</th>
+                  <th className="px-5 py-2.5">{t("Date")}</th>
+                  <th className="px-4 py-2.5">{t("Packet size")}</th>
+                  <th className="px-4 py-2.5 text-right">{t("Stock added")}</th>
+                  <th className="px-4 py-2.5 text-right">{t("Sold since")}</th>
+                  <th className="px-4 py-2.5">{t("Note")}</th>
+                  <th className="px-5 py-2.5 text-right">{t("Updated")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0eb]">
@@ -2901,29 +2762,29 @@ function StockPage({
                       </td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-[#eef2eb] px-2 py-0.5 text-[11px] font-semibold text-[#5f6f64]">
-                          {meta.shortLabel}
+                          {t(meta.shortLabel)}
                         </span>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right font-semibold text-[#2f3f33]">
                         +{formatStockQty(Number(entry.quantity), meta.isBulk)}{" "}
-                        {meta.unitLabel}
+                        {t(meta.unitLabel)}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right text-[#59685d]">
                         {formatStockQty(soldSince, meta.isBulk)}{" "}
-                        {meta.unitLabel}
+                        {t(meta.unitLabel)}
                       </td>
                       <td className="max-w-[220px] truncate px-4 py-3 text-[#7c877f]">
                         {entry.note || "—"}
                       </td>
                       <td className="whitespace-nowrap px-5 py-3 text-right text-xs text-[#98a19a]">
-                        {new Intl.DateTimeFormat("en-IN", {
+                        {new Intl.DateTimeFormat(dateLocale(), {
                           day: "2-digit",
                           month: "short",
                           hour: "2-digit",
                           minute: "2-digit",
                         }).format(new Date(entry.created_at))}
                         <DeleteButton
-                          label="Delete stock entry"
+                          label={t("Delete stock entry")}
                           onClick={() => onDeleteEntry(entry)}
                         />
                       </td>
@@ -2936,7 +2797,7 @@ function StockPage({
           </>
         )}
         <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs leading-5 text-[#8d968e]">
-          Stock left = stock added − sold.
+          {t("Stock left = stock added − sold.")}
         </div>
       </div>
     </section>
@@ -2959,7 +2820,7 @@ function StockForm({
 
   return (
     <form onSubmit={onSubmit} className="space-y-4">
-      <Field label="Packet size" required>
+      <Field label={t("Packet size")} required>
         <select
           className={inputClass}
           name="stockUnit"
@@ -2967,12 +2828,12 @@ function StockForm({
           onChange={(event) => setStockUnit(event.target.value as StockUnit)}
           required
         >
-          <option value="500g">500g packets</option>
-          <option value="1kg">1kg packets</option>
-          <option value="bulk">Bulk sugar (kg)</option>
+          <option value="500g">{t("500g packets")}</option>
+          <option value="1kg">{t("1kg packets")}</option>
+          <option value="bulk">{t("Bulk sugar (kg)")}</option>
         </select>
       </Field>
-      <Field label={isBulk ? "Quantity (kg)" : "Number of packets"} required>
+      <Field label={isBulk ? t("Quantity (kg)") : t("Number of packets")} required>
         <input
           className={inputClass}
           name="quantity"
@@ -2984,7 +2845,7 @@ function StockForm({
           placeholder={isBulk ? "e.g. 50" : "e.g. 200"}
         />
       </Field>
-      <Field label="Stock added on" required>
+      <Field label={t("Stock added on")} required>
         <input
           className={inputClass}
           name="addedOn"
@@ -2994,19 +2855,19 @@ function StockForm({
           required
         />
       </Field>
-      <Field label="Note">
+      <Field label={t("Note")}>
         <input
           className={inputClass}
           name="note"
           maxLength={240}
-          placeholder="e.g. Weekly stock from supplier"
+          placeholder={t("e.g. Weekly stock from supplier")}
         />
       </Field>
       <FormError message={error} />
       <ModalActions
         onCancel={onCancel}
         saving={saving}
-        submitLabel="Save stock"
+        submitLabel={t("Save stock")}
       />
     </form>
   );
@@ -3083,7 +2944,7 @@ function CustomerProfilePage({
         className="-ml-1 inline-flex h-10 items-center gap-1.5 rounded-full pr-3 text-sm font-semibold text-[#5f6c63] transition active:bg-white"
       >
         <ArrowLeft size={18} />
-        Customers
+        {t("Customers")}
       </button>
 
       <section className="mt-2 overflow-hidden rounded-[26px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
@@ -3099,13 +2960,13 @@ function CustomerProfilePage({
             </h2>
             <p className="mt-0.5 truncate text-sm text-[#7d887f]">
               {[customer.phone, customer.address].filter(Boolean).join(" · ") ||
-                "No phone or area saved"}
+                t("No phone or area saved")}
             </p>
           </div>
-          <IconAction label="Edit customer" onClick={onEditCustomer}>
+          <IconAction label={t("Edit customer")} onClick={onEditCustomer}>
             <Edit size={17} />
           </IconAction>
-          <IconAction label="Delete customer" tone="danger" onClick={onDeleteCustomer}>
+          <IconAction label={t("Delete customer")} tone="danger" onClick={onDeleteCustomer}>
             <Trash2 size={17} />
           </IconAction>
         </div>
@@ -3125,12 +2986,12 @@ function CustomerProfilePage({
             }`}
           >
             {hasDue
-              ? "Has to pay you · பாக்கி"
+              ? t("Has to pay you · பாக்கி")
               : hasAdvance
-                ? "Advance with us · முன்பணம்"
+                ? t("Advance with us · முன்பணம்")
                 : isSettled
-                  ? "All paid"
-                  : "No sales yet"}
+                  ? t("All paid")
+                  : t("No sales yet")}
           </p>
           <p
             className={`mt-1 text-[32px] font-bold leading-none tracking-[-0.04em] tabular-nums ${
@@ -3147,7 +3008,7 @@ function CustomerProfilePage({
           </p>
           {hasAdvance && (
             <p className="mt-1.5 text-xs text-[#4f86a6]">
-              Used automatically on the next sale
+              {t("Used automatically on the next sale")}
             </p>
           )}
           {paidPercent !== null && hasDue && (
@@ -3158,27 +3019,27 @@ function CustomerProfilePage({
                   style={{ width: `${paidPercent}%` }}
                 />
               </div>
-              <p className="mt-1 text-xs text-[#8a6a64]">{paidPercent}% paid so far</p>
+              <p className="mt-1 text-xs text-[#8a6a64]">{paidPercent}{t("% paid so far")}</p>
             </div>
           )}
         </div>
 
         <dl className="grid grid-cols-3 divide-x divide-[#eef0eb] px-1 py-4 text-center sm:px-3">
           <div className="px-2">
-            <dt className="text-xs text-[#8a948c]">Total bills</dt>
+            <dt className="text-xs text-[#8a948c]">{t("Total bills")}</dt>
             <dd className="mt-0.5 truncate text-[15px] font-bold text-[#2a392f] tabular-nums">
               {formatOptionalMoney(customer.total_billed)}
             </dd>
           </div>
           <div className="px-2">
-            <dt className="text-xs text-[#8a948c]">Total paid</dt>
+            <dt className="text-xs text-[#8a948c]">{t("Total paid")}</dt>
             <dd className="mt-0.5 truncate text-[15px] font-bold text-[#285d42] tabular-nums">
               {formatOptionalMoney(customer.total_paid)}
             </dd>
           </div>
           <div className="px-2">
             <dt className="text-xs text-[#8a948c]">
-              {opening > 0 ? "Old balance" : "Last paid"}
+              {opening > 0 ? t("Old balance") : t("Last paid")}
             </dt>
             <dd
               className={`mt-0.5 truncate text-[15px] font-bold tabular-nums ${
@@ -3202,7 +3063,7 @@ function CustomerProfilePage({
           onClick={onNewSale}
         >
           <Plus size={20} />
-          New sale
+          {t("New sale")}
         </button>
         <button
           type="button"
@@ -3211,17 +3072,17 @@ function CustomerProfilePage({
           onClick={onReceivePayment}
         >
           <Banknote size={20} className="text-[#285d42]" />
-          Receive
+          {t("Receive")}
         </button>
         {customer.phone ? (
           <a className={actionClass} href={`tel:${customer.phone}`}>
             <Phone size={20} className="text-[#285d42]" />
-            Call
+            {t("Call")}
           </a>
         ) : (
           <button type="button" className={actionClass} disabled>
             <Phone size={20} />
-            Call
+            {t("Call")}
           </button>
         )}
         {whatsappHref ? (
@@ -3232,17 +3093,17 @@ function CustomerProfilePage({
             rel="noopener noreferrer"
           >
             <MessageCircle size={20} className="text-[#1f8a4c]" />
-            Remind
+            <span className="text-[11px]">{t("Remind")}</span>
           </a>
         ) : (
           <button
             type="button"
             className={actionClass}
             disabled
-            title="Needs a phone number and some due amount"
+            title={t("Needs a phone number and some due amount")}
           >
             <MessageCircle size={20} />
-            Remind
+            <span className="text-[11px]">{t("Remind")}</span>
           </button>
         )}
       </div>
@@ -3256,27 +3117,23 @@ function CustomerProfilePage({
       <section className="mt-4 overflow-hidden rounded-[22px] border border-[#e9ebe6] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
         <div className="flex items-center justify-between gap-2 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
           <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
-            History
+            {t("History")}
           </h3>
           <span className="text-xs text-[#8d968e]">
-            {salesCount} {salesCount === 1 ? "sale" : "sales"} ·{" "}
-            {paymentCount} {paymentCount === 1 ? "payment" : "payments"}
+            {t("{count} sales · {payments} payments", { count: salesCount, payments: paymentCount })}
           </span>
         </div>
 
         {loading ? (
-          <div className="flex items-center justify-center gap-2 px-5 py-12 text-sm text-[#7c867e]">
-            <LoaderCircle size={17} className="animate-spin" />
-            Loading history…
-          </div>
+          <SkeletonRows label={t("Loading history…")} />
         ) : history.length === 0 ? (
           <div className="px-5 py-12 text-center">
             <ShoppingBag className="mx-auto text-[#8ca18d]" size={24} />
             <p className="mt-2 text-sm font-semibold text-[#405046]">
-              Nothing here yet
+              {t("Nothing here yet")}
             </p>
             <p className="mt-1 text-xs text-[#8a938c]">
-              Sales and payments will show here.
+              {t("Sales and payments will show here.")}
             </p>
           </div>
         ) : (
@@ -3285,11 +3142,11 @@ function CustomerProfilePage({
               <table className="w-full min-w-[640px] text-left text-xs">
                 <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
                   <tr>
-                    <th className="px-5 py-2.5">Date</th>
-                    <th className="px-4 py-2.5">Type &amp; Description</th>
-                    <th className="px-4 py-2.5 text-right">Bill</th>
-                    <th className="px-4 py-2.5 text-right">Paid</th>
-                    <th className="px-5 py-2.5 text-right">Balance after</th>
+                    <th className="px-5 py-2.5">{t("Date")}</th>
+                    <th className="px-4 py-2.5">{t("Type & Description")}</th>
+                    <th className="px-4 py-2.5 text-right">{t("Bill")}</th>
+                    <th className="px-4 py-2.5 text-right">{t("Paid")}</th>
+                    <th className="px-5 py-2.5 text-right">{t("Balance after")}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eef0eb]">
@@ -3311,10 +3168,10 @@ function CustomerProfilePage({
                             }`}
                           >
                             {entry.kind === "sale"
-                              ? "Sale"
+                              ? t("Sale")
                               : entry.kind === "opening"
-                                ? "Opening"
-                                : "Payment"}
+                                ? t("Opening")
+                                : t("Payment")}
                           </span>
                           <span className="font-semibold text-[#2f3f33]">
                             {entry.description}
@@ -3334,7 +3191,7 @@ function CustomerProfilePage({
                         )}
                         {entry.kind === "payment" && (
                           <DeleteButton
-                            label="Delete payment"
+                            label={t("Delete payment")}
                             onClick={() => onDeletePayment(entry)}
                           />
                         )}
@@ -3362,7 +3219,7 @@ function CustomerProfilePage({
                 <tfoot className="border-t border-[#e5e9e2] bg-[#f8faf7]">
                   <tr className="text-xs font-semibold text-[#405046]">
                     <td className="px-5 py-3" colSpan={2}>
-                      Totals
+                      {t("Totals")}
                     </td>
                     <td className="px-4 py-3 text-right">
                       {formatOptionalMoney(customer.total_billed)}
@@ -3387,7 +3244,7 @@ function CustomerProfilePage({
                       className="px-5 py-2.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#7b887e]"
                       colSpan={4}
                     >
-                      Balance now
+                      {t("Balance now")}
                     </td>
                     <td
                       className={`px-5 py-2.5 text-right text-sm font-bold ${
@@ -3433,11 +3290,11 @@ function CustomerProfilePage({
                         <p className="truncate text-sm font-semibold text-[#2f3f33]">
                           {isSale
                             ? entry.sale_unit === "bulk"
-                              ? `${entry.sale_quantity} kg sugar`
-                              : `${entry.sale_quantity} × ${entry.sale_unit} packet`
+                              ? t("{count} kg sugar", { count: entry.sale_quantity })
+                              : t("{count} × {size} packet", { count: entry.sale_quantity, size: entry.sale_unit })
                             : isOpening
-                              ? "Old balance"
-                              : `Paid · ${entry.payment_method ? paymentMethodLabel(entry.payment_method) : "Cash"}`}
+                              ? t("Old balance")
+                              : t("Paid · {method}", { method: paymentMethodLabel(entry.payment_method ?? "cash") })}
                         </p>
                         <p
                           className={`shrink-0 text-sm font-bold tabular-nums ${
@@ -3454,7 +3311,7 @@ function CustomerProfilePage({
                           {formatShortDate(entry.date)}
                           {isSale && entry.credit > 0 && (
                             <span className="text-[#285d42]">
-                              {" "}· paid {formatMoney(entry.credit)}
+                              {" "}{t("· paid")} {formatMoney(entry.credit)}
                             </span>
                           )}
                           {isSale && ledgerAdvanceNote(entry) && (
@@ -3462,7 +3319,7 @@ function CustomerProfilePage({
                           )}
                           {entry.kind === "payment" && (
                             <DeleteButton
-                              label="Delete payment"
+                              label={t("Delete payment")}
                               onClick={() => onDeletePayment(entry)}
                             />
                           )}
@@ -3545,6 +3402,36 @@ function getWhatsAppUrl(customer: Customer) {
   return `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
 }
 
+function LanguageSwitch({ language }: { language: Language }) {
+  return (
+    <div
+      role="group"
+      aria-label="Language / மொழி"
+      className="grid grid-cols-2 gap-1 rounded-xl border border-[#e2e6df] bg-white p-1"
+    >
+      {(
+        [
+          ["ta", "தமிழ்"],
+          ["en", "English"],
+        ] as const
+      ).map(([value, label]) => (
+        <button
+          key={value}
+          type="button"
+          lang={value}
+          aria-pressed={language === value}
+          onClick={() => setLanguage(value)}
+          className={`min-h-10 rounded-lg text-sm font-semibold ${
+            language === value ? "bg-[#285d42] text-white" : "text-[#6c796f]"
+          }`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function DeleteButton({
   label,
   onClick,
@@ -3560,7 +3447,7 @@ function DeleteButton({
       className="ml-2 inline-flex min-h-9 items-center gap-1 text-xs font-semibold text-[#b25543]"
     >
       <Trash2 size={13} />
-      Delete
+      {t("Delete")}
     </button>
   );
 }
@@ -3715,7 +3602,7 @@ function CustomerActionsMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Actions for ${customer.name}`}
-        title="More actions"
+        title={t("More actions")}
         onClick={toggle}
         className={`inline-flex shrink-0 items-center justify-center rounded-lg transition ${
           open
@@ -3751,7 +3638,7 @@ function CustomerActionsMenu({
             }}
           >
             <Eye size={15} className="text-[#7a8780]" />
-            Details
+            {t("Details")}
           </button>
 
           <button
@@ -3770,7 +3657,7 @@ function CustomerActionsMenu({
             }}
           >
             <Banknote size={15} className="text-[#7a8780]" />
-            Receive / Advance
+            {t("Receive / Advance")}
             {hasDue && (
               <span className="ml-auto text-xs font-semibold text-red-600">
                 {formatMoney(customer.pending_balance as number)}
@@ -3793,7 +3680,7 @@ function CustomerActionsMenu({
             }}
           >
             <BookOpen size={15} className="text-[#7a8780]" />
-            Ledger
+            {t("Ledger")}
           </button>
 
           {whatsappUrl ? (
@@ -3837,7 +3724,7 @@ function CustomerActionsMenu({
             }}
           >
             <Edit size={15} className="text-[#7a8780]" />
-            Edit customer
+            {t("Edit customer")}
           </button>
         </div>
       )}
@@ -3875,7 +3762,7 @@ function StockAlerts({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
-              Stock
+              {t("Stock")}
             </h3>
             {tracking && (
               <span
@@ -3886,8 +3773,8 @@ function StockAlerts({
                 }`}
               >
                 {alerts.length
-                  ? `${alerts.length} running low`
-                  : "All good"}
+                  ? t("{count} running low", { count: alerts.length })
+                  : t("All good")}
               </span>
             )}
           </div>
@@ -3899,17 +3786,14 @@ function StockAlerts({
       </div>
 
       {loading && !data ? (
-        <div className="flex flex-1 items-center justify-center gap-2 py-10 text-sm text-[#7c867e]">
-          <LoaderCircle size={16} className="animate-spin" />
-          Checking stock…
-        </div>
+        <SkeletonRows label={t("Checking stock…")} rows={2} />
       ) : !tracking ? (
         <div className="mt-4 flex-1 rounded-xl border border-dashed border-[#e2e6df] bg-[#fafbf9] px-4 py-6 text-center">
           <p className="text-sm font-semibold text-[#405046]">
-            Stock tracking is not set up
+            {t("Stock tracking is not set up")}
           </p>
           <p className="mt-1 text-xs leading-5 text-[#8a938c]">
-            Add your first stock entry to see alerts here.
+            {t("Add your first stock entry to see alerts here.")}
           </p>
         </div>
       ) : alerts.length === 0 ? (
@@ -3917,10 +3801,10 @@ function StockAlerts({
           <Check size={18} className="shrink-0 text-[#3f7a56]" />
           <div>
             <p className="text-sm font-semibold text-[#356347]">
-              Stock is fine
+              {t("Stock is fine")}
             </p>
             <p className="mt-0.5 text-xs text-[#6f8674]">
-              Nothing is running low.
+              {t("Nothing is running low.")}
             </p>
           </div>
         </div>
@@ -3940,11 +3824,10 @@ function StockAlerts({
               >
                 <div className="min-w-0">
                   <span className="block text-xs font-semibold text-[#3d4c40]">
-                    {meta.label}
+                    {t(meta.label)}
                   </span>
                   <span className="mt-0.5 block text-xs text-[#8b958d]">
-                    Only {formatStockQty(remaining, meta.isBulk)} {meta.unitLabel}{" "}
-                    left
+                    {t("Only {quantity} {unit} left", { quantity: formatStockQty(remaining, meta.isBulk), unit: t(meta.unitLabel) })}
                   </span>
                 </div>
                 <span
@@ -3954,7 +3837,7 @@ function StockAlerts({
                       : "bg-amber-100 text-amber-800"
                   }`}
                 >
-                  {empty ? "Out of stock" : "Low stock"}
+                  {empty ? t("Out of stock") : t("Low stock")}
                 </span>
               </li>
             );
@@ -3967,7 +3850,7 @@ function StockAlerts({
         onClick={onManage}
         className="mt-3 inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#e2e7e0] bg-white px-3 text-xs font-semibold text-[#445248] transition active:scale-[0.98]"
       >
-        Open stock
+        {t("Open stock")}
         <ArrowUpRight size={13} />
       </button>
     </section>
@@ -3975,11 +3858,13 @@ function StockAlerts({
 }
 
 function DashboardTransactions({
+  loading,
   sales,
   payments,
   customers,
   onViewAll,
 }: {
+  loading: boolean;
   sales: CustomerSummaryResult["recentSales"];
   payments: CustomerSummaryResult["recentPayments"];
   customers: Customer[];
@@ -4030,7 +3915,7 @@ function DashboardTransactions({
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
-              Recent activity
+              {t("Recent activity")}
             </h3>
           </div>
         </div>
@@ -4039,19 +3924,21 @@ function DashboardTransactions({
           onClick={onViewAll}
           className="inline-flex h-9 items-center gap-1 rounded-full bg-[#f0f5ef] px-3 text-xs font-semibold text-[#285d42] transition active:scale-95"
         >
-          See all
+          {t("See all")}
           <ArrowUpRight size={13} />
         </button>
       </div>
 
-      {rows.length === 0 ? (
+      {loading ? (
+        <SkeletonRows label={t("Loading…")} />
+      ) : rows.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-5 py-10 text-center">
           <ShoppingBag className="text-[#8ca18d]" size={22} />
           <p className="mt-2 text-sm font-semibold text-[#405046]">
-            No transactions yet
+            {t("No transactions yet")}
           </p>
           <p className="mt-1 text-xs text-[#8a938c]">
-            New sales and payments show here.
+            {t("New sales and payments show here.")}
           </p>
         </div>
       ) : (
@@ -4077,12 +3964,12 @@ function DashboardTransactions({
                 </span>
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold text-[#29382e]">
-                    {customerNames.get(row.customerId) ?? "Customer"}
+                    {customerNames.get(row.customerId) ?? t("Customer")}
                   </p>
                   <p className="mt-0.5 text-xs text-[#8e9891]">
                     {formatShortDate(row.date)} ·{" "}
-                    {row.kind === "sale" ? "Sale" : "Payment"}
-                    {row.status === "cancelled" ? " · Cancelled" : ""}
+                    {row.kind === "sale" ? t("Sale") : t("Payment")}
+                    {row.status === "cancelled" ? ` ${t("· Cancelled")}` : ""}
                   </p>
                 </div>
               </div>
@@ -4109,12 +3996,12 @@ function DashboardTransactions({
                   }`}
                 >
                   {row.status === "cancelled"
-                    ? "Cancelled"
+                    ? t("Cancelled")
                     : row.kind === "sale"
                       ? (row.balance ?? 0) > 0
-                        ? `${formatMoney(row.balance ?? 0)} due`
-                        : "Fully paid"
-                      : "Payment received"}
+                        ? t("{amount} due", { amount: formatMoney(row.balance ?? 0) })
+                        : t("Fully paid")
+                      : t("Payment received")}
                 </p>
               </div>
             </li>
@@ -4128,7 +4015,7 @@ function DashboardTransactions({
 
 function saleItemsLabel(sale: SaleRecord) {
   return sale.sale_unit === "bulk"
-    ? `${Number(sale.sale_quantity)} kg bulk`
+    ? t("{count} kg bulk", { count: Number(sale.sale_quantity) })
     : `${Number(sale.sale_quantity)} × ${sale.sale_unit}`;
 }
 
@@ -4136,19 +4023,19 @@ function ledgerAdvanceNote(entry: LedgerEntry) {
   if (entry.kind !== "sale") return "";
   const parts: string[] = [];
   if (entry.credit_applied > 0) {
-    parts.push(`Advance used ${formatMoney(entry.credit_applied)}`);
+    parts.push(t("Advance used {amount}", { amount: formatMoney(entry.credit_applied) }));
   }
   if (entry.overpaid_amount > 0) {
-    parts.push(`Extra to advance ${formatMoney(entry.overpaid_amount)}`);
+    parts.push(t("Extra to advance {amount}", { amount: formatMoney(entry.overpaid_amount) }));
   }
   return parts.join(" · ");
 }
 
 function paymentMethodLabel(method: PaymentMethod) {
   if (method === "upi") return "UPI";
-  if (method === "bank") return "Bank transfer";
-  if (method === "other") return "Other";
-  return "Cash";
+  if (method === "bank") return t("Bank transfer");
+  if (method === "other") return t("Other");
+  return t("Cash");
 }
 
 /**
@@ -4193,17 +4080,17 @@ function currentSaleDues(
 
 function saleStatusBadge(sale: SaleRecord, currentDue = Number(sale.balance)) {
   if (sale.status === "cancelled") {
-    return { label: "Cancelled", className: "bg-slate-100 text-slate-600" };
+    return { label: t("Cancelled"), className: "bg-slate-100 text-slate-600" };
   }
   const payable =
     Number(sale.total_amount) - Number(sale.credit_applied ?? 0);
   if (currentDue <= 0) {
-    return { label: "Paid", className: "bg-emerald-50 text-emerald-700" };
+    return { label: t("Paid"), className: "bg-emerald-50 text-emerald-700" };
   }
   if (currentDue < payable) {
-    return { label: "Part paid", className: "bg-amber-50 text-amber-700" };
+    return { label: t("Part paid"), className: "bg-amber-50 text-amber-700" };
   }
-  return { label: "Not paid", className: "bg-red-50 text-red-700" };
+  return { label: t("Not paid"), className: "bg-red-50 text-red-700" };
 }
 
 function SalesManagement({
@@ -4274,20 +4161,21 @@ function SalesManagement({
     0,
   );
 
+  const firstLoad = loading && sales.length === 0;
   const summaryItems = [
-    { label: "Total bills", value: formatMoney(billed), tone: "text-[#29382e]" },
-    { label: "Paid at sale", value: formatMoney(collected), tone: "text-[#285d42]" },
+    { label: t("Total bills"), value: formatMetric(billed, firstLoad, false), tone: "text-[#29382e]" },
+    { label: t("Paid at sale"), value: formatMetric(collected, firstLoad, false), tone: "text-[#285d42]" },
     {
-      label: "Still due",
-      value: formatMoney(stillDue),
+      label: t("Still due"),
+      value: formatMetric(stillDue, firstLoad, false),
       tone: stillDue > 0 ? "text-red-600" : "text-emerald-700",
     },
-    { label: "Discount given", value: formatMoney(discounts), tone: "text-[#9a6133]" },
+    { label: t("Discount given"), value: formatMetric(discounts, firstLoad, false), tone: "text-[#9a6133]" },
   ];
 
   return (
     <section
-      aria-label="Sales"
+      aria-label={t("Sales")}
       className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]"
     >
       <div className="grid grid-cols-2 gap-px border-b border-[#eef0eb] bg-[#eef0eb] lg:grid-cols-4">
@@ -4316,18 +4204,18 @@ function SalesManagement({
             className={`${inputClass} !mt-0 pl-10`}
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search customer or note"
-            aria-label="Search sales"
+            placeholder={t("Search customer or note")}
+            aria-label={t("Search sales")}
           />
         </div>
         <div className="-mx-4 flex gap-2 overflow-x-auto px-4 [scrollbar-width:none] sm:mx-0 sm:px-0">
           {(
             [
-              ["all", "all", "All"],
-              ["completed", "all", "Active"],
-              ["all", "cash", "Cash"],
+              ["all", "all", t("All")],
+              ["completed", "all", t("Active")],
+              ["all", "cash", t("Cash")],
               ["all", "upi", "UPI"],
-              ["cancelled", "all", "Cancelled"],
+              ["cancelled", "all", t("Cancelled")],
             ] as const
           ).map(([status, method, label]) => {
             const active = statusFilter === status && paymentFilter === method;
@@ -4352,38 +4240,35 @@ function SalesManagement({
           })}
         </div>
         <span className="hidden text-xs text-[#8d968e] sm:ml-auto sm:block">
-          {filtered.length} of {sales.length}
+          {filtered.length} {t("of")} {sales.length}
         </span>
       </div>
 
       {error && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-100 bg-amber-50 px-5 py-3 text-xs text-amber-900 sm:px-6">
-          <span>{error}</span>
+          <span>{t(error)}</span>
           <button
             type="button"
             className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 font-semibold text-amber-900"
             onClick={onRetry}
           >
-            Try again
+            {t("Try again")}
           </button>
         </div>
       )}
 
       {loading && sales.length === 0 ? (
-        <div className="flex items-center justify-center gap-2 px-5 py-14 text-sm text-[#7c867e]">
-          <LoaderCircle size={16} className="animate-spin" />
-          Loading sales…
-        </div>
+        <SkeletonRows label={t("Loading sales…")} />
       ) : filtered.length === 0 ? (
         <div className="px-5 py-14 text-center">
           <ShoppingBag className="mx-auto text-[#8ca18d]" size={24} />
           <p className="mt-2 text-sm font-semibold text-[#405046]">
-            {sales.length === 0 ? "No sales yet" : "No sales found"}
+            {sales.length === 0 ? t("No sales yet") : t("No sales found")}
           </p>
           <p className="mt-1 text-xs text-[#8a938c]">
             {sales.length === 0
-              ? "Tap + to record your first sale."
-              : "Try another name or filter."}
+              ? t("Tap + to record your first sale.")
+              : t("Try another name or filter.")}
           </p>
         </div>
       ) : (
@@ -4392,14 +4277,14 @@ function SalesManagement({
             <table className="w-full min-w-[1080px] text-left">
               <thead className="border-b border-[#eef0eb] bg-[#fbfcfa]">
                 <tr className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#969e97]">
-                  <th className="px-5 py-3">Date</th>
-                  <th className="px-4 py-3">Customer</th>
-                  <th className="px-4 py-3">Sale details</th>
-                  <th className="px-4 py-3">Paid at sale</th>
-                  <th className="px-4 py-3 text-right">Bill</th>
-                  <th className="px-4 py-3 text-right">Due now</th>
-                  <th className="px-4 py-3 text-center">Status</th>
-                  <th className="px-5 py-3 text-right">Actions</th>
+                  <th className="px-5 py-3">{t("Date")}</th>
+                  <th className="px-4 py-3">{t("Customer")}</th>
+                  <th className="px-4 py-3">{t("Sale details")}</th>
+                  <th className="px-4 py-3">{t("Paid at sale")}</th>
+                  <th className="px-4 py-3 text-right">{t("Bill")}</th>
+                  <th className="px-4 py-3 text-right">{t("Due now")}</th>
+                  <th className="px-4 py-3 text-center">{t("Status")}</th>
+                  <th className="px-5 py-3 text-right">{t("Actions")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0eb]">
@@ -4426,7 +4311,7 @@ function SalesManagement({
                           {formatDate(sale.sale_date)}
                         </span>
                         <span className="mt-0.5 block text-[11px] text-[#929b93]">
-                          {new Intl.DateTimeFormat("en-IN", {
+                          {new Intl.DateTimeFormat(dateLocale(), {
                             hour: "2-digit",
                             minute: "2-digit",
                           }).format(new Date(sale.created_at))}
@@ -4434,10 +4319,10 @@ function SalesManagement({
                       </td>
                       <td className="px-4 py-3.5">
                         <span className="block text-sm font-semibold text-[#29382e]">
-                          {customer?.name ?? "Customer"}
+                          {customer?.name ?? t("Customer")}
                         </span>
                         <span className="mt-0.5 block text-xs text-[#8e9891]">
-                          {customer?.phone || "No phone"}
+                          {customer?.phone || t("No phone")}
                         </span>
                       </td>
                       <td className="px-4 py-3.5">
@@ -4446,11 +4331,11 @@ function SalesManagement({
                         </span>
                         <span className="mt-1 block text-[11px] text-[#929b93]">
                           @ {formatMoney(Number(sale.rate_per_unit))}
-                          {sale.sale_unit === "bulk" ? " / kg" : " each"}
+                          {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
                         </span>
                         {Number(sale.discount_amount) > 0 && (
                           <span className="mt-0.5 block text-[11px] font-medium text-[#9a6133]">
-                            Discount {formatMoney(Number(sale.discount_amount))}
+                            {t("Discount")} {formatMoney(Number(sale.discount_amount))}
                           </span>
                         )}
                         {sale.notes && (
@@ -4460,7 +4345,7 @@ function SalesManagement({
                         )}
                         {sale.status === "cancelled" && sale.cancel_reason && (
                           <span className="mt-0.5 block max-w-[190px] truncate text-[11px] text-[#9a6a60]">
-                            Cancelled: {sale.cancel_reason}
+                            {t("Cancelled:")} {sale.cancel_reason}
                           </span>
                         )}
                       </td>
@@ -4476,7 +4361,7 @@ function SalesManagement({
                         </span>
                         <div className="mt-2 space-y-1 text-xs">
                           <div className="flex items-baseline justify-between gap-3">
-                            <span className="text-[#7c877f]">Paid now</span>
+                            <span className="text-[#7c877f]">{t("Paid now")}</span>
                             <span className="font-semibold text-[#285d42]">
                               {formatMoney(paidNow)}
                             </span>
@@ -4484,7 +4369,7 @@ function SalesManagement({
                           {creditUsed > 0 && (
                             <div className="flex items-baseline justify-between gap-3">
                               <span className="text-[#7c877f]">
-                                Advance used
+                                {t("Advance used")}
                               </span>
                               <span className="font-semibold text-sky-700">
                                 {formatMoney(creditUsed)}
@@ -4494,7 +4379,7 @@ function SalesManagement({
                           {overpaid > 0 && (
                             <div className="flex items-baseline justify-between gap-3">
                               <span className="text-[#7c877f]">
-                                Extra → advance
+                                {t("Extra → advance")}
                               </span>
                               <span className="font-semibold text-sky-700">
                                 {formatMoney(overpaid)}
@@ -4520,46 +4405,46 @@ function SalesManagement({
                         ) : currentDue > 0 ? (
                           <>
                             <span className="block text-sm font-bold text-red-600">
-                              Due {formatMoney(currentDue)}
+                              {t("Due")} {formatMoney(currentDue)}
                             </span>
                             <span className="mt-0.5 block text-[11px] text-[#b07c74]">
-                              still to pay
+                              {t("still to pay")}
                             </span>
                           </>
                         ) : balance > 0 ? (
                           <>
                             <span className="block text-sm font-bold text-emerald-700">
-                              Paid
+                              {t("Paid")}
                             </span>
                             <span className="mt-0.5 block text-[11px] text-[#7d9483]">
-                              paid later
+                              {t("paid later")}
                             </span>
                           </>
                         ) : overpaid > 0 ? (
                           <>
                             <span className="block text-sm font-bold text-sky-700">
-                              Advance {formatMoney(overpaid)}
+                              {t("Advance")} {formatMoney(overpaid)}
                             </span>
                             <span className="mt-0.5 block text-[11px] text-[#6f98ad]">
-                              saved for next sale
+                              {t("saved for next sale")}
                             </span>
                           </>
                         ) : creditUsed > 0 ? (
                           <>
                             <span className="block text-sm font-bold text-emerald-700">
-                              Settled
+                              {t("Settled")}
                             </span>
                             <span className="mt-0.5 block text-[11px] text-[#7d9483]">
-                              covered by advance
+                              {t("covered by advance")}
                             </span>
                           </>
                         ) : (
                           <>
                             <span className="block text-sm font-bold text-emerald-700">
-                              Settled
+                              {t("Settled")}
                             </span>
                             <span className="mt-0.5 block text-[11px] text-[#7d9483]">
-                              fully paid
+                              {t("fully paid")}
                             </span>
                           </>
                         )}
@@ -4575,7 +4460,7 @@ function SalesManagement({
                         <div className="flex items-center justify-end gap-1">
                           <button
                             type="button"
-                            title="Print receipt"
+                            title={t("Print receipt")}
                             aria-label={`Print receipt for ${customer?.name ?? "sale"}`}
                             onClick={() => onReceipt(sale)}
                             className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#627067] transition hover:bg-[#f3f6f1]"
@@ -4586,8 +4471,8 @@ function SalesManagement({
                             <>
                               <button
                                 type="button"
-                                title="Edit sale"
-                                aria-label="Edit sale"
+                                title={t("Edit sale")}
+                                aria-label={t("Edit sale")}
                                 onClick={() => onEdit(sale)}
                                 className="rounded-lg border border-[#e6eae4] bg-white p-1.5 text-[#627067] transition hover:bg-[#f3f6f1]"
                               >
@@ -4595,8 +4480,8 @@ function SalesManagement({
                               </button>
                               <button
                                 type="button"
-                                title="Cancel sale"
-                                aria-label="Cancel sale"
+                                title={t("Cancel sale")}
+                                aria-label={t("Cancel sale")}
                                 onClick={() => onCancel(sale)}
                                 className="rounded-lg border border-[#f0d9d4] bg-white p-1.5 text-[#b25543] transition hover:bg-[#fff4f1]"
                               >
@@ -4630,12 +4515,12 @@ function SalesManagement({
                   >
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[15px] font-semibold text-[#25372c]">
-                        {customer?.name ?? "Customer"}
+                        {customer?.name ?? t("Customer")}
                       </span>
                       <span className="mt-0.5 block truncate text-xs text-[#86918a]">
                         {saleItemsLabel(sale)} · {formatShortDate(sale.sale_date)} ·{" "}
                         {paymentMethodLabel(sale.payment_method)}
-                        {discount > 0 ? ` · ${formatMoney(discount)} off` : ""}
+                        {discount > 0 ? ` · ${t("{amount} off", { amount: formatMoney(discount) })}` : ""}
                       </span>
                     </span>
                     <span className="shrink-0 text-right">
@@ -4650,7 +4535,7 @@ function SalesManagement({
                         className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${status.className}`}
                       >
                         {currentDue > 0 && !isCancelled
-                          ? `${formatMoney(currentDue)} due`
+                          ? t("{amount} due", { amount: formatMoney(currentDue) })
                           : status.label}
                       </span>
                     </span>
@@ -4665,9 +4550,9 @@ function SalesManagement({
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fbfcfa] px-5 py-3 text-xs text-[#8d968e]">
         <span>
-          {filtered.length} sale{filtered.length === 1 ? "" : "s"} · newest first
+          {t(filtered.length === 1 ? "{count} sale · newest first" : "{count} sales · newest first", { count: filtered.length })}
         </span>
-        <span>Cancelled sales are not counted</span>
+        <span>{t("Cancelled sales are not counted")}</span>
       </div>
     </section>
   );
@@ -4701,69 +4586,69 @@ function ReceiptView({
             KARUMBU SAKKARAI
           </p>
           <p className="text-[11px] uppercase tracking-[0.14em] text-[#7d877f]">
-            Cane sugar ledger
+            {t("Cane sugar ledger")}
           </p>
           <p className="mt-1 text-[11px] text-[#8d968e]">
-            Receipt #{sale.id.slice(0, 8).toUpperCase()}
+            {t("Receipt #")}{sale.id.slice(0, 8).toUpperCase()}
           </p>
         </div>
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Date</span>
+          <span className="text-[#7d877f]">{t("Date")}</span>
           <span className="font-semibold">{formatDate(sale.sale_date)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Customer</span>
+          <span className="text-[#7d877f]">{t("Customer")}</span>
           <span className="text-right font-semibold">
-            {customer?.name ?? "Customer"}
+            {customer?.name ?? t("Customer")}
           </span>
         </div>
         {customer?.phone && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">Phone</span>
+            <span className="text-[#7d877f]">{t("Phone")}</span>
             <span>{customer.phone}</span>
           </div>
         )}
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Items</span>
+          <span className="text-[#7d877f]">{t("Items")}</span>
           <span className="text-right font-semibold">
             {saleItemsLabel(sale)}
           </span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Rate</span>
+          <span className="text-[#7d877f]">{t("Rate")}</span>
           <span>
             {formatMoney(Number(sale.rate_per_unit))}
-            {sale.sale_unit === "bulk" ? " / kg" : " each"}
+            {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
           </span>
         </div>
         {discount > 0 && (
           <>
             <div className="flex justify-between gap-4">
-              <span className="text-[#7d877f]">Amount</span>
+              <span className="text-[#7d877f]">{t("Amount")}</span>
               <span>{formatMoney(gross)}</span>
             </div>
             <div className="flex justify-between gap-4">
-              <span className="text-[#7d877f]">Discount</span>
+              <span className="text-[#7d877f]">{t("Discount")}</span>
               <span>- {formatMoney(discount)}</span>
             </div>
           </>
         )}
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
         <div className="flex justify-between gap-4 text-sm font-bold text-[#29382e]">
-          <span>Bill total</span>
+          <span>{t("Bill total")}</span>
           <span>{formatMoney(total)}</span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Paid</span>
+          <span className="text-[#7d877f]">{t("Paid")}</span>
           <span className="font-semibold text-[#285d42]">
             {formatMoney(paid)}
           </span>
         </div>
         {creditUsed > 0 && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">Advance used</span>
+            <span className="text-[#7d877f]">{t("Advance used")}</span>
             <span className="font-semibold text-sky-700">
               {formatMoney(creditUsed)}
             </span>
@@ -4771,41 +4656,41 @@ function ReceiptView({
         )}
         {overpaid > 0 && (
           <div className="flex justify-between gap-4">
-            <span className="text-[#7d877f]">Extra (kept as advance)</span>
+            <span className="text-[#7d877f]">{t("Extra (kept as advance)")}</span>
             <span className="font-semibold text-[#285d42]">
               {formatMoney(overpaid)}
             </span>
           </div>
         )}
         <div className="flex justify-between gap-4 font-bold">
-          <span>Unpaid on this bill</span>
+          <span>{t("Unpaid on this bill")}</span>
           <span className={balance > 0 ? "text-red-600" : "text-emerald-700"}>
             {formatMoney(balance)}
           </span>
         </div>
         <div className="flex justify-between gap-4">
-          <span className="text-[#7d877f]">Paid by</span>
+          <span className="text-[#7d877f]">{t("Paid by")}</span>
           <span className="font-semibold">
             {paymentMethodLabel(sale.payment_method)}
           </span>
         </div>
         {sale.status === "cancelled" && (
           <p className="mt-3 rounded-md border border-red-200 bg-red-50 py-1 text-center text-xs font-bold tracking-[0.18em] text-red-600">
-            CANCELLED
+            {t("CANCELLED")}
           </p>
         )}
         {sale.notes && (
           <p className="mt-3 border-t border-dashed border-[#cfd6cc] pt-2 text-[11px] text-[#7d877f]">
-            Note: {sale.notes}
+            {t("Note:")} {sale.notes}
           </p>
         )}
         {sale.status === "cancelled" && sale.cancel_reason && (
           <p className="mt-1 text-[11px] text-[#9a6a60]">
-            Cancelled: {sale.cancel_reason}
+            {t("Cancelled:")} {sale.cancel_reason}
           </p>
         )}
         <p className="mt-4 text-center text-[11px] text-[#8d968e]">
-          Thank you!
+          {t("Thank you!")}
         </p>
       </div>
       {whatsappUrl ? (
@@ -4816,11 +4701,11 @@ function ReceiptView({
           className="flex h-12 items-center justify-center gap-2 rounded-xl bg-[#1f8a4c] text-sm font-semibold text-white transition active:scale-[0.98]"
         >
           <MessageCircle size={18} />
-          Send bill on WhatsApp
+          {t("Send bill on WhatsApp")}
         </a>
       ) : (
         <p className="rounded-xl bg-[#f6f8f4] px-4 py-3 text-center text-xs text-[#7a857d]">
-          Add a phone number to this customer to send the bill on WhatsApp.
+          {t("Add a phone number to this customer to send the bill on WhatsApp.")}
         </p>
       )}
       <div
@@ -4832,21 +4717,21 @@ function ReceiptView({
           onClick={() => printReceipt(sale, customer)}
         >
           <Printer size={15} />
-          Print
+          {t("Print")}
         </button>
         {sale.status === "completed" && (
           <>
             <button type="button" className={secondaryButton} onClick={onEdit}>
               <Edit size={15} />
-              Edit
+              {t("Edit")}
             </button>
             <button
               type="button"
               className={`${secondaryButton} whitespace-nowrap !px-2 !text-[#b25543]`}
               onClick={onCancel}
             >
-              <Ban size={15} />
-              Cancel sale
+              <Ban size={15} className="shrink-0" />
+              {t("Cancel sale")}
             </button>
           </>
         )}
@@ -4864,20 +4749,20 @@ function getBillWhatsAppUrl(sale: SaleRecord, customer: Customer | undefined) {
   const paid = Number(sale.amount_paid) + Number(sale.overpaid_amount);
   const creditUsed = Number(sale.credit_applied);
   const lines = [
-    `*Karumbu Sakkarai* - Bill #${sale.id.slice(0, 8).toUpperCase()}`,
+    `*Karumbu Sakkarai* - ${t("Bill")} #${sale.id.slice(0, 8).toUpperCase()}`,
     `${customer.name} · ${formatDate(sale.sale_date)}`,
-    ...(sale.status === "cancelled" ? ["*CANCELLED*"] : []),
+    ...(sale.status === "cancelled" ? [`*${t("CANCELLED")}*`] : []),
     "",
     `${saleItemsLabel(sale)} @ ${formatMoney(Number(sale.rate_per_unit))} = ${formatMoney(total + discount)}`,
-    ...(discount > 0 ? [`Discount: -${formatMoney(discount)}`] : []),
-    `*Bill total: ${formatMoney(total)}*`,
-    ...(creditUsed > 0 ? [`Advance used: ${formatMoney(creditUsed)}`] : []),
-    `Paid: ${formatMoney(paid)}${paid > 0 ? ` (${paymentMethodLabel(sale.payment_method)})` : ""}`,
+    ...(discount > 0 ? [`${t("Discount")}: -${formatMoney(discount)}`] : []),
+    `*${t("Bill total")}: ${formatMoney(total)}*`,
+    ...(creditUsed > 0 ? [`${t("Advance used")}: ${formatMoney(creditUsed)}`] : []),
+    `${t("Paid")}: ${formatMoney(paid)}${paid > 0 ? ` (${paymentMethodLabel(sale.payment_method)})` : ""}`,
     ...(customer.pending_balance !== null && customer.pending_balance > 0
-      ? ["", `*Total due now (பாக்கி): ${formatMoney(customer.pending_balance)}*`]
+      ? ["", `*${t("Total due now (பாக்கி)")}: ${formatMoney(customer.pending_balance)}*`]
       : []),
     ...(customer.advance_balance !== null && customer.advance_balance > 0
-      ? ["", `Advance with us (முன்பணம்): ${formatMoney(customer.advance_balance)}`]
+      ? ["", `${t("Advance with us (முன்பணம்)")}: ${formatMoney(customer.advance_balance)}`]
       : []),
     "",
     "நன்றி! Thank you!",
@@ -4913,7 +4798,7 @@ function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
   const receiptNumber = sale.id.slice(0, 8).toUpperCase();
   const windowRef = window.open("", "_blank", "width=420,height=640");
   if (!windowRef) {
-    window.alert("Allow pop-ups to print the receipt.");
+    window.alert(t("Allow pop-ups to print the receipt."));
     return;
   }
   windowRef.document.write(`<!doctype html>
@@ -4942,27 +4827,27 @@ function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
   <div class="receipt">
     <div class="center">
       <p class="brand">KARUMBU SAKKARAI</p>
-      <div class="small muted">Cane sugar ledger</div>
+      <div class="small muted">${t("Cane sugar ledger")}</div>
       <div class="small muted">Receipt #${escapeHtml(receiptNumber)}</div>
     </div>
     <div class="divider"></div>
-    <div class="row"><span class="muted">Date</span><span class="strong">${escapeHtml(formatDate(sale.sale_date))}</span></div>
-    <div class="row"><span class="muted">Customer</span><span class="strong">${escapeHtml(customer?.name ?? "Customer")}</span></div>
-    ${customer?.phone ? `<div class="row"><span class="muted">Phone</span><span>${escapeHtml(customer.phone)}</span></div>` : ""}
+    <div class="row"><span class="muted">${t("Date")}</span><span class="strong">${escapeHtml(formatDate(sale.sale_date))}</span></div>
+    <div class="row"><span class="muted">${t("Customer")}</span><span class="strong">${escapeHtml(customer?.name ?? t("Customer"))}</span></div>
+    ${customer?.phone ? `<div class="row"><span class="muted">${t("Phone")}</span><span>${escapeHtml(customer.phone)}</span></div>` : ""}
     <div class="divider"></div>
-    <div class="row"><span class="muted">Items</span><span class="strong">${escapeHtml(saleItemsLabel(sale))}</span></div>
-    <div class="row"><span class="muted">Rate</span><span>${escapeHtml(formatMoney(Number(sale.rate_per_unit)))}${sale.sale_unit === "bulk" ? " / kg" : " each"}</span></div>
-    ${discount > 0 ? `<div class="row"><span class="muted">Amount</span><span>${escapeHtml(formatMoney(gross))}</span></div><div class="row"><span class="muted">Discount</span><span>- ${escapeHtml(formatMoney(discount))}</span></div>` : ""}
+    <div class="row"><span class="muted">${t("Items")}</span><span class="strong">${escapeHtml(saleItemsLabel(sale))}</span></div>
+    <div class="row"><span class="muted">${t("Rate")}</span><span>${escapeHtml(formatMoney(Number(sale.rate_per_unit)))}${sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}</span></div>
+    ${discount > 0 ? `<div class="row"><span class="muted">${t("Amount")}</span><span>${escapeHtml(formatMoney(gross))}</span></div><div class="row"><span class="muted">${t("Discount")}</span><span>- ${escapeHtml(formatMoney(discount))}</span></div>` : ""}
     <div class="divider"></div>
-    <div class="row total"><span>Bill total</span><span>${escapeHtml(formatMoney(total))}</span></div>
-    <div class="row"><span class="muted">Paid</span><span class="strong">${escapeHtml(formatMoney(paid))}</span></div>
-    ${creditUsed > 0 ? `<div class="row"><span class="muted">Advance used</span><span class="strong">${escapeHtml(formatMoney(creditUsed))}</span></div>` : ""}
-    ${overpaid > 0 ? `<div class="row"><span class="muted">Extra (kept as advance)</span><span class="strong">${escapeHtml(formatMoney(overpaid))}</span></div>` : ""}
-    <div class="row strong"><span>Unpaid on this bill</span><span>${escapeHtml(formatMoney(balance))}</span></div>
-    <div class="row"><span class="muted">Paid by</span><span class="strong">${escapeHtml(paymentMethodLabel(sale.payment_method))}</span></div>
-    ${sale.status === "cancelled" ? `<div class="cancelled">CANCELLED</div>` : ""}
+    <div class="row total"><span>${t("Bill total")}</span><span>${escapeHtml(formatMoney(total))}</span></div>
+    <div class="row"><span class="muted">${t("Paid")}</span><span class="strong">${escapeHtml(formatMoney(paid))}</span></div>
+    ${creditUsed > 0 ? `<div class="row"><span class="muted">${t("Advance used")}</span><span class="strong">${escapeHtml(formatMoney(creditUsed))}</span></div>` : ""}
+    ${overpaid > 0 ? `<div class="row"><span class="muted">${t("Extra (kept as advance)")}</span><span class="strong">${escapeHtml(formatMoney(overpaid))}</span></div>` : ""}
+    <div class="row strong"><span>${t("Unpaid on this bill")}</span><span>${escapeHtml(formatMoney(balance))}</span></div>
+    <div class="row"><span class="muted">${t("Paid by")}</span><span class="strong">${escapeHtml(paymentMethodLabel(sale.payment_method))}</span></div>
+    ${sale.status === "cancelled" ? `<div class="cancelled">${t("CANCELLED")}</div>` : ""}
     ${sale.notes ? `<div class="divider"></div><div class="small muted">Note: ${escapeHtml(sale.notes)}</div>` : ""}
-    <div class="footer">Thank you!</div>
+    <div class="footer">${t("Thank you!")}</div>
   </div>
   <script>window.onload = function () { window.print(); };</script>
 </body>
@@ -5035,7 +4920,7 @@ function Modal({
           </div>
           <button
             type="button"
-            aria-label="Close dialog"
+            aria-label={t("Close dialog")}
             className="-mr-2 flex h-11 w-11 items-center justify-center rounded-full text-[#849087] hover:bg-[#f3f5f1] active:bg-[#eaeee7]"
             onClick={onClose}
           >
@@ -5051,29 +4936,31 @@ function Modal({
 function modalTitle(modal: Exclude<ModalKind, null>) {
   switch (modal) {
     case "customer":
-      return "New customer";
+      return t("New customer");
     case "edit-customer":
-      return "Edit customer";
-    case "customer-details":
-      return "Customer details";
+      return t("Edit customer");
     case "sale":
-      return "New sale";
+      return t("New sale");
     case "edit-sale":
-      return "Edit sale";
+      return t("Edit sale");
     case "cancel-sale":
-      return "Cancel sale";
+      return t("Cancel sale");
     case "receipt":
-      return "Bill";
+      return t("Bill");
     case "payment":
-      return "Receive money";
+      return t("Receive money");
     case "ledger":
-      return "Account history";
+      return t("Account history");
     case "reminder":
-      return "WhatsApp reminder";
+      return t("WhatsApp reminder");
     case "opening-balance":
-      return "Old balance";
+      return t("Old balance");
+    case "day-closing":
+      return t("Day closing");
+    case "shop-settings":
+      return t("Shop settings");
     case "stock":
-      return "Add stock";
+      return t("Add stock");
   }
 }
 
@@ -5106,7 +4993,7 @@ function Field({
 function FormError({ message }: { message: string }) {
   return message ? (
     <div className="rounded-xl border border-[#f0d9d4] bg-[#fff6f3] px-3.5 py-3 text-sm text-[#a64836]">
-      {message}
+      {t(message)}
     </div>
   ) : null;
 }
@@ -5139,7 +5026,7 @@ function ModalActions({
         onClick={onCancel}
         disabled={saving}
       >
-        Cancel
+        {t("Cancel")}
       </button>
       <button
         type="submit"
@@ -5147,7 +5034,7 @@ function ModalActions({
         disabled={saving}
       >
         {saving ? <LoaderCircle size={16} className="animate-spin" /> : <Check size={16} />}
-        {saving ? "Saving…" : submitLabel}
+        {saving ? t("Saving…") : submitLabel}
       </button>
     </div>
   );
@@ -5155,15 +5042,15 @@ function ModalActions({
 
 function customerBalanceLabel(customer: Customer) {
   if (customer.pending_balance != null && customer.pending_balance > 0) {
-    return { text: `${formatMoney(customer.pending_balance)} due`, tone: "due" as const };
+    return { text: t("{amount} due", { amount: formatMoney(customer.pending_balance) }), tone: "due" as const };
   }
   if (customer.advance_balance != null && customer.advance_balance > 0) {
     return {
-      text: `${formatMoney(customer.advance_balance)} advance`,
+      text: t("{amount} advance", { amount: formatMoney(customer.advance_balance) }),
       tone: "advance" as const,
     };
   }
-  return { text: "No due", tone: "clear" as const };
+  return { text: t("No due"), tone: "clear" as const };
 }
 
 const NEW_CUSTOMER_ID = "__new_customer__";
@@ -5205,8 +5092,8 @@ function CustomerSelect({
 
   const triggerLabel =
     selectedId === NEW_CUSTOMER_ID
-      ? "＋ New customer"
-      : (selected?.name ?? "Select a customer");
+      ? t("＋ New customer")
+      : (selected?.name ?? t("Select a customer"));
   const badge = selected && includeBalances ? customerBalanceLabel(selected) : null;
 
   return (
@@ -5254,7 +5141,7 @@ function CustomerSelect({
                   setOpen(false);
                 }
               }}
-              placeholder="Search name, phone or area…"
+              placeholder={t("Search name, phone or area…")}
               className="h-11 w-full rounded-lg bg-[#f6f8f4] pl-10 pr-3 text-sm outline-none placeholder:text-[#a0a79f] focus:ring-2 focus:ring-[#e7f0e7]"
             />
           </div>
@@ -5267,7 +5154,7 @@ function CustomerSelect({
                   className="flex min-h-12 w-full items-center gap-2 px-4 text-left text-sm font-semibold text-[#285d42] active:bg-[#eef4ee]"
                 >
                   <Plus size={16} />
-                  Create new customer
+                  {t("Create new customer")}
                 </button>
               </li>
             )}
@@ -5303,7 +5190,7 @@ function CustomerSelect({
             })}
             {filtered.length === 0 && (
               <li className="px-4 py-6 text-center text-sm text-[#8a938c]">
-                No customers match “{search}”.
+                {t("No customers match “{query}”.", { query: search })}
               </li>
             )}
           </ul>
@@ -5335,6 +5222,7 @@ function BalanceChip({
 }
 
 function SaleForm({
+  shop,
   customers,
   sale,
   initialCustomerId,
@@ -5345,6 +5233,7 @@ function SaleForm({
   onCancel,
   submitLabel,
 }: {
+  shop: ShopSettings | null;
   customers: Customer[];
   sale?: SaleRecord | null;
   initialCustomerId?: string;
@@ -5443,9 +5332,9 @@ function SaleForm({
   );
 
   const unitOptions = [
-    { value: "500g", label: "500 g", hint: "packet" },
-    { value: "1kg", label: "1 kg", hint: "packet" },
-    { value: "bulk", label: "Loose", hint: "per kg" },
+    { value: "500g", label: t("500 g"), hint: t("packet") },
+    { value: "1kg", label: t("1 kg"), hint: t("packet") },
+    { value: "bulk", label: t("Loose"), hint: t("per kg") },
   ] as const;
 
   const changeUnit = (unit: "500g" | "1kg" | "bulk") => {
@@ -5460,11 +5349,11 @@ function SaleForm({
 
   return (
     <form onSubmit={onSubmit} className="space-y-5">
-      <Field label="Customer" required asGroup>
+      <Field label={t("Customer")} required asGroup>
         {isEditing ? (
           <input
             className={`${inputClass} bg-[#f5f7f3] text-[#6c796f]`}
-            value={selectedCustomer?.name ?? "Customer"}
+            value={selectedCustomer?.name ?? t("Customer")}
             disabled
           />
         ) : (
@@ -5479,16 +5368,16 @@ function SaleForm({
       </Field>
       {isNewCustomer && (
         <div className="grid grid-cols-2 gap-3 rounded-2xl border border-dashed border-[#d5e2d3] bg-[#f8fbf7] p-3">
-          <Field label="Name" required>
+          <Field label={t("Name")} required>
             <input
               className={inputClass}
               name="newCustomerName"
               required
               maxLength={120}
-              placeholder="Customer name"
+              placeholder={t("Customer name")}
             />
           </Field>
-          <Field label="Phone">
+          <Field label={t("Phone")}>
             <input
               className={inputClass}
               name="newCustomerPhone"
@@ -5497,15 +5386,15 @@ function SaleForm({
               pattern="[0-9]{10}"
               minLength={10}
               maxLength={10}
-              title="Enter a 10-digit phone number."
-              placeholder="10 digits"
+              title={t("Enter a 10-digit phone number.")}
+              placeholder={t("10 digits")}
             />
           </Field>
         </div>
       )}
 
       <div>
-        <p className="text-sm font-medium text-[#48574c]">What was sold?</p>
+        <p className="text-sm font-medium text-[#48574c]">{t("What was sold?")}</p>
         <div className="mt-1.5 grid grid-cols-3 gap-2">
           {unitOptions.map((option) => {
             const active = saleUnit === option.value;
@@ -5535,11 +5424,11 @@ function SaleForm({
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <Field label={saleUnit === "bulk" ? "How many kg?" : "How many packets?"} required asGroup>
+        <Field label={saleUnit === "bulk" ? t("How many kg?") : t("How many packets?")} required asGroup>
           <div className="mt-1.5 flex h-12 items-stretch overflow-hidden rounded-xl border border-[#e4e8e1] bg-white focus-within:border-[#8eae94] focus-within:ring-2 focus-within:ring-[#e7f0e7]">
             <button
               type="button"
-              aria-label="Less"
+              aria-label={t("Less")}
               onClick={() => step(saleUnit === "bulk" ? -0.5 : -1)}
               className="w-10 shrink-0 text-xl font-semibold text-[#5f6c63] active:bg-[#f2f5f0]"
             >
@@ -5559,7 +5448,7 @@ function SaleForm({
             />
             <button
               type="button"
-              aria-label="More"
+              aria-label={t("More")}
               onClick={() => step(saleUnit === "bulk" ? 0.5 : 1)}
               className="w-10 shrink-0 text-xl font-semibold text-[#285d42] active:bg-[#f2f5f0]"
             >
@@ -5567,7 +5456,7 @@ function SaleForm({
             </button>
           </div>
         </Field>
-        <Field label={saleUnit === "bulk" ? "Rate per kg (₹)" : "Rate per packet (₹)"} required>
+        <Field label={saleUnit === "bulk" ? t("Rate per kg (₹)") : t("Rate per packet (₹)")} required>
           <input
             className={`${inputClass} !h-12 text-base font-bold`}
             type="number"
@@ -5588,19 +5477,19 @@ function SaleForm({
 
       <div className="rounded-2xl bg-[#f4f8f3] p-4">
         <div className="flex items-baseline justify-between">
-          <span className="text-sm font-semibold text-[#4d5d52]">Bill amount</span>
+          <span className="text-sm font-semibold text-[#4d5d52]">{t("Bill amount")}</span>
           <span className="text-2xl font-bold tracking-[-0.03em] text-[#1f2f25] tabular-nums">
             {formatMoney(total)}
           </span>
         </div>
         {discountValue > 0 && gross > 0 && (
           <p className="mt-0.5 text-right text-xs text-[#9a6133]">
-            {formatMoney(gross)} − {formatMoney(Math.min(discountValue, gross))} discount
+            {formatMoney(gross)} − {formatMoney(Math.min(discountValue, gross))} {t("discount")}
           </p>
         )}
         {advanceApplied > 0 && (
           <div className="mt-2 flex items-center justify-between border-t border-[#e2ebe0] pt-2 text-sm">
-            <span className="text-sky-700">Advance used</span>
+            <span className="text-sky-700">{t("Advance used")}</span>
             <span className="font-semibold text-sky-700 tabular-nums">
               − {formatMoney(advanceApplied)}
             </span>
@@ -5608,7 +5497,7 @@ function SaleForm({
         )}
         {advanceApplied > 0 && (
           <div className="mt-1 flex items-center justify-between text-sm">
-            <span className="font-semibold text-[#35483a]">To collect now</span>
+            <span className="font-semibold text-[#35483a]">{t("To collect now")}</span>
             <span className="font-bold text-[#1f2f25] tabular-nums">
               {formatMoney(payableTotal)}
             </span>
@@ -5616,7 +5505,7 @@ function SaleForm({
         )}
         {!sale && advanceAvailable > advanceApplied && total === 0 && (
           <p className="mt-1 text-xs text-sky-700">
-            {formatMoney(advanceAvailable)} advance available
+            {formatMoney(advanceAvailable)} {t("advance available")}
           </p>
         )}
       </div>
@@ -5624,7 +5513,7 @@ function SaleForm({
       <div>
         <div className="flex items-end justify-between gap-2">
           <label htmlFor="sale-paid" className="text-sm font-medium text-[#48574c]">
-            Money received now (₹)
+            {t("Money received now (₹)")}
           </label>
           <div className="flex gap-1.5">
             <button
@@ -5632,14 +5521,14 @@ function SaleForm({
               onClick={() => setPaid(payableTotal ? String(payableTotal) : "")}
               className="h-8 rounded-full border border-[#cfe0cc] bg-[#f2f8f1] px-3 text-xs font-semibold text-[#285d42] active:scale-95"
             >
-              Full
+              {t("Full")}
             </button>
             <button
               type="button"
               onClick={() => setPaid("")}
               className="h-8 rounded-full border border-[#e2e6df] bg-white px-3 text-xs font-semibold text-[#6b766d] active:scale-95"
             >
-              None
+              {t("None")}
             </button>
           </div>
         </div>
@@ -5669,12 +5558,13 @@ function SaleForm({
                     : "text-[#6c796f]"
                 }`}
               >
-                {method === "cash" ? "Cash" : "UPI"}
+                {method === "cash" ? t("Cash") : "UPI"}
               </button>
             ))}
           </div>
         </div>
         <input type="hidden" name="paymentMethod" value={paymentMethod} />
+        {paymentMethod === "upi" && <UpiQr shop={shop} amount={paidValue} />}
         {total > 0 && (
           <p
             className={`mt-2 rounded-xl px-3 py-2 text-sm font-semibold ${
@@ -5686,10 +5576,10 @@ function SaleForm({
             }`}
           >
             {balance > 0
-              ? `${formatMoney(balance)} will be added to due`
+              ? t("{amount} will be added to due", { amount: formatMoney(balance) })
               : overpaid > 0
-                ? `${formatMoney(overpaid)} extra will be kept as advance`
-                : "Fully paid ✓"}
+                ? t("{amount} extra will be kept as advance", { amount: formatMoney(overpaid) })
+                : t("Fully paid ✓")}
           </p>
         )}
       </div>
@@ -5701,7 +5591,7 @@ function SaleForm({
           onClick={() => setShowMore((current) => !current)}
           className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#516056]"
         >
-          More options (date, discount, note)
+          {t("More options (date, discount, note)")}
           <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
         </button>
         <div
@@ -5710,7 +5600,7 @@ function SaleForm({
           className="mt-2 space-y-3"
         >
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Sale date" required>
+            <Field label={t("Sale date")} required>
               <input
                 className={inputClass}
                 type="date"
@@ -5720,7 +5610,7 @@ function SaleForm({
                 required
               />
             </Field>
-            <Field label="Discount (₹)">
+            <Field label={t("Discount (₹)")}>
               <input
                 className={inputClass}
                 type="number"
@@ -5734,13 +5624,13 @@ function SaleForm({
               />
             </Field>
           </div>
-          <Field label="Note">
+          <Field label={t("Note")}>
             <input
               className={inputClass}
               name="notes"
               maxLength={500}
               defaultValue={sale?.notes ?? ""}
-              placeholder="Optional"
+              placeholder={t("Optional")}
             />
           </Field>
         </div>
@@ -5753,9 +5643,228 @@ function SaleForm({
       <ModalActions
         onCancel={onCancel}
         saving={saving}
-        submitLabel={submitLabel ?? "Save sale"}
+        submitLabel={submitLabel ?? t("Save sale")}
       />
     </form>
+  );
+}
+
+/** QR code any UPI app can scan to pay this amount to the shop. */
+function UpiQr({ shop, amount }: { shop: ShopSettings | null; amount: number }) {
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  // Otherwise the Save bar covers half of the code on a phone.
+  useEffect(() => {
+    if (open) boxRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [open]);
+
+  if (!shop) {
+    return (
+      <p className="mt-2 rounded-xl bg-[#f6f8f4] px-3 py-2 text-xs text-[#7a857d]">
+        {t("To show a payment QR, add your UPI ID in Menu → Shop settings.")}
+      </p>
+    );
+  }
+  if (amount <= 0) {
+    return (
+      <p className="mt-2 rounded-xl bg-[#f6f8f4] px-3 py-2 text-xs text-[#7a857d]">
+        {t("Enter the money received to show the payment QR.")}
+      </p>
+    );
+  }
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className={`${secondaryButton} mt-2 w-full`}
+      >
+        <QrCode size={16} />
+        {t("Show payment QR")}
+      </button>
+    );
+  }
+
+  const code = qrcode(0, "M");
+  code.addData(
+    `upi://pay?pa=${shop.upi_id}&pn=${encodeURIComponent(shop.upi_name)}&am=${amount.toFixed(2)}&cu=INR`,
+  );
+  code.make();
+  const size = code.getModuleCount();
+  let path = "";
+  for (let row = 0; row < size; row += 1) {
+    for (let column = 0; column < size; column += 1) {
+      if (code.isDark(row, column)) path += `M${column} ${row}h1v1h-1z`;
+    }
+  }
+
+  return (
+    <div
+      ref={boxRef}
+      className="mt-2 rounded-2xl border border-[#e4e8e1] bg-white p-4 text-center"
+    >
+      {/* Scanners need the empty border of 4 modules. */}
+      <svg
+        role="img"
+        aria-label={t("Payment QR")}
+        viewBox={`-4 -4 ${size + 8} ${size + 8}`}
+        shapeRendering="crispEdges"
+        className="mx-auto w-full max-w-[240px]"
+      >
+        <path d={path} fill="#000" />
+      </svg>
+      <p className="mt-1 text-lg font-bold tabular-nums">{formatMoney(amount)}</p>
+      <p className="truncate text-xs text-[#6d7a71]">
+        {shop.upi_name} · {shop.upi_id}
+      </p>
+      <p className="mt-2 text-xs font-medium text-[#9a6133]">
+        {t("Check that the money reached your bank before saving.")}
+      </p>
+    </div>
+  );
+}
+
+const PAYMENT_METHODS: PaymentMethod[] = ["cash", "upi", "bank", "other"];
+
+function DayClosingView({ initialDate }: { initialDate: string }) {
+  const [date, setDate] = useState(initialDate);
+  const [closing, setClosing] = useState<DayClosing | null>(null);
+  const [error, setError] = useState("");
+  const [startCash, setStartCash] = useState("");
+  const [countedCash, setCountedCash] = useState("");
+
+  useEffect(() => {
+    let current = true;
+    setClosing(null);
+    setError("");
+    fetchDayClosing(date).then(
+      (result) => {
+        if (current) setClosing(result);
+      },
+      (reason: unknown) => {
+        if (current) {
+          setError(
+            reason instanceof Error ? reason.message : t("Unable to load this day."),
+          );
+        }
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [date]);
+
+  const rows = PAYMENT_METHODS.map((method) => ({
+    method,
+    cameIn: closing?.methods[method]?.came_in ?? 0,
+    wentOut: closing?.methods[method]?.went_out ?? 0,
+  }));
+  const cash = rows[0];
+  const expectedCash =
+    Math.round((Number(startCash || 0) + cash.cameIn - cash.wentOut) * 100) / 100;
+  const difference =
+    Math.round((Number(countedCash || 0) - expectedCash) * 100) / 100;
+
+  return (
+    <div className="space-y-4">
+      <input
+        aria-label={t("Choose date")}
+        className={`${inputClass} !mt-0`}
+        type="date"
+        value={date}
+        max={today()}
+        onChange={(event) => setDate(event.target.value || today())}
+      />
+      <FormError message={error} />
+      {!closing && !error && (
+        <SkeletonRows label={t("Loading…")} rows={3} />
+      )}
+      {closing && (
+        <>
+          <div className="flex items-baseline justify-between rounded-2xl bg-[#f4f8f3] px-4 py-3 text-sm">
+            <span className="font-semibold text-[#4d5d52]">
+              {t("Bills ({count})", { count: closing.bill_count })}
+            </span>
+            <span className="text-lg font-bold tabular-nums">
+              {formatMoney(closing.bill_total)}
+            </span>
+          </div>
+          <dl className="divide-y divide-[#eef0eb] rounded-2xl border border-[#e4e8e1] px-4">
+            {rows
+              .filter(
+                ({ method, cameIn, wentOut }) =>
+                  method === "cash" || method === "upi" || cameIn > 0 || wentOut > 0,
+              )
+              .map(({ method, cameIn, wentOut }) => (
+                <div key={method} className="flex items-start justify-between gap-3 py-3">
+                  <dt className="text-sm font-medium text-[#48574c]">
+                    {paymentMethodLabel(method)}
+                    {wentOut > 0 && (
+                      <span className="mt-0.5 block text-xs font-normal text-[#b25543]">
+                        {t("Returned to customers")}
+                      </span>
+                    )}
+                  </dt>
+                  <dd className="text-right text-base font-bold text-[#285d42] tabular-nums">
+                    {formatMoney(cameIn)}
+                    {wentOut > 0 && (
+                      <span className="mt-0.5 block text-xs font-semibold text-[#b25543]">
+                        − {formatMoney(wentOut)}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              ))}
+          </dl>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label={t("Cash at day start (₹)")}>
+              <input
+                className={inputClass}
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="0.01"
+                value={startCash}
+                onChange={(event) => setStartCash(event.target.value)}
+                placeholder="0"
+              />
+            </Field>
+            <Field label={t("Cash counted now (₹)")}>
+              <input
+                className={inputClass}
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="0.01"
+                value={countedCash}
+                onChange={(event) => setCountedCash(event.target.value)}
+                placeholder="0"
+              />
+            </Field>
+          </div>
+          <div className="rounded-2xl bg-[#285d42] px-4 py-3.5 text-white">
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="text-sm font-medium">{t("Cash you should have")}</span>
+              <span className="text-2xl font-bold tabular-nums">
+                {formatMoney(expectedCash)}
+              </span>
+            </div>
+            {countedCash !== "" && (
+              <p className="mt-1 text-right text-sm font-semibold">
+                {difference === 0
+                  ? t("Matches ✓")
+                  : difference < 0
+                    ? t("{amount} short", { amount: formatMoney(-difference) })
+                    : t("{amount} extra", { amount: formatMoney(difference) })}
+              </p>
+            )}
+          </div>
+          <p className="text-xs leading-5 text-[#7a857d]">
+            {t("Money you spent from the cash box is not counted here. These two amounts are not saved.")}
+          </p>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -5902,8 +6011,8 @@ function PaymentsDueLedgerPage({
     downloadCsv(
       `customer-dues-${today()}.csv`,
       [
-        "Customer name",
-        "Phone",
+        t("Customer name"),
+        t("Phone"),
         "Opening balance",
         "Total purchases",
         "Total payments received",
@@ -5932,24 +6041,23 @@ function PaymentsDueLedgerPage({
       <div className="rounded-[22px] border border-[#f1dcd7] bg-gradient-to-br from-white to-[#fff6f4] p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5">
         <div className="flex items-end justify-between gap-3">
           <div className="min-w-0">
-            <p className="text-xs font-semibold text-[#8a6a64]">Total due to collect</p>
+            <p className="text-xs font-semibold text-[#8a6a64]">{t("Total due to collect")}</p>
             <p className="mt-1 truncate text-3xl font-bold tracking-[-0.04em] text-red-600 tabular-nums">
               {formatMetric(summary?.outstanding, loading, stale)}
             </p>
           </div>
           {summary && !stale && !loading && (
             <p className="shrink-0 text-xs text-[#8a7a76]">
-              {summary.dueCustomerCount} customer
-              {summary.dueCustomerCount === 1 ? "" : "s"}
+              {t(summary.dueCustomerCount === 1 ? "{count} customer" : "{count} customers", { count: summary.dueCustomerCount })}
             </p>
           )}
         </div>
         <dl className="mt-3 grid grid-cols-3 divide-x divide-[#f1e2de] border-t border-[#f1e2de] pt-3">
           {(
             [
-              ["Received today", summary?.collectedToday, "text-[#285d42]"],
-              ["This month", summary?.collectedThisMonth, "text-[#285d42]"],
-              ["Advance with us", summary?.totalAdvance, "text-sky-700"],
+              [t("Received today"), summary?.collectedToday, "text-[#285d42]"],
+              [t("This month"), summary?.collectedThisMonth, "text-[#285d42]"],
+              [t("Advance"), summary?.totalAdvance, "text-sky-700"],
             ] as const
           ).map(([label, value, tone]) => (
             <div key={label} className="min-w-0 px-2 first:pl-0 last:pr-0">
@@ -5965,7 +6073,7 @@ function PaymentsDueLedgerPage({
       <div className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
         <div className="flex items-center justify-between gap-3 border-b border-[#eef0eb] px-4 py-3.5 sm:px-5">
           <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
-            Customer dues
+            {t("Customer dues")}
           </h3>
           <div className="flex items-center gap-2">
             <span className="hidden sm:block">
@@ -5976,7 +6084,7 @@ function PaymentsDueLedgerPage({
                 disabled={filtered.length === 0}
               >
                 <Download size={15} />
-                Export
+                {t("Export")}
               </button>
             </span>
             <button
@@ -5985,7 +6093,7 @@ function PaymentsDueLedgerPage({
               onClick={() => onOpeningBalance()}
             >
               <Plus size={14} />
-              Old balance
+              {t("Old balance")}
             </button>
           </div>
         </div>
@@ -6002,7 +6110,7 @@ function PaymentsDueLedgerPage({
                 className={`${inputClass} !mt-0 pl-10`}
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search name or phone"
+                placeholder={t("Search name or phone")}
               />
             </div>
             <button
@@ -6016,7 +6124,7 @@ function PaymentsDueLedgerPage({
               }`}
             >
               <SlidersHorizontal size={15} />
-              <span className="hidden sm:inline">Filters</span>
+              <span className="hidden sm:inline">{t("Filters")}</span>
               {filterCount > 0 && (
                 <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#285d42] px-1 text-[11px] text-white">
                   {filterCount}
@@ -6027,10 +6135,10 @@ function PaymentsDueLedgerPage({
           <div className="-mx-4 flex gap-2 overflow-x-auto px-4 [scrollbar-width:none] sm:mx-0 sm:px-0">
             {(
               [
-                ["due", "Has due"],
-                ["advance", "Advance"],
-                ["settled", "Fully paid"],
-                ["all", "All"],
+                ["due", t("Has due")],
+                ["advance", t("Advance")],
+                ["settled", t("Fully paid")],
+                ["all", t("All")],
               ] as const
             ).map(([value, label]) => (
               <button
@@ -6051,7 +6159,7 @@ function PaymentsDueLedgerPage({
           {showFilters && (
             <div className="grid gap-2.5 rounded-2xl bg-[#f7f9f5] p-3 sm:grid-cols-3">
               <label className="block text-xs font-semibold text-[#6d7a71]">
-                Sort by
+                {t("Sort by")}
                 <select
                   className={`${inputClass} !mt-1`}
                   value={sort}
@@ -6059,13 +6167,13 @@ function PaymentsDueLedgerPage({
                     setSort(event.target.value as "outstanding" | "name" | "recent")
                   }
                 >
-                  <option value="outstanding">Highest due first</option>
-                  <option value="recent">Recently paid</option>
-                  <option value="name">Name (A–Z)</option>
+                  <option value="outstanding">{t("Highest due first")}</option>
+                  <option value="recent">{t("Recently paid")}</option>
+                  <option value="name">{t("Name (A–Z)")}</option>
                 </select>
               </label>
               <label className="block text-xs font-semibold text-[#6d7a71]">
-                Last paid from
+                {t("Last paid from")}
                 <input
                   type="date"
                   className={`${inputClass} !mt-1`}
@@ -6074,7 +6182,7 @@ function PaymentsDueLedgerPage({
                 />
               </label>
               <label className="block text-xs font-semibold text-[#6d7a71]">
-                Last paid to
+                {t("Last paid to")}
                 <input
                   type="date"
                   className={`${inputClass} !mt-1`}
@@ -6092,7 +6200,7 @@ function PaymentsDueLedgerPage({
                     setSort("outstanding");
                   }}
                 >
-                  Reset filters
+                  {t("Reset filters")}
                 </button>
               )}
             </div>
@@ -6101,30 +6209,27 @@ function PaymentsDueLedgerPage({
 
         {error && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f0d9d4] bg-[#fff6f3] px-4 py-3 text-xs text-[#a64836] sm:px-5">
-            <span>{error}</span>
+            <span>{t(error)}</span>
             <button
               type="button"
               onClick={onRefresh}
               className="font-semibold underline underline-offset-2"
             >
-              Try again
+              {t("Try again")}
             </button>
           </div>
         )}
 
         {loading && !summary ? (
-          <div className="flex items-center justify-center gap-2 py-16 text-sm text-[#7c867e]">
-            <LoaderCircle size={17} className="animate-spin" />
-            Loading dues…
-          </div>
+          <SkeletonRows label={t("Loading dues…")} />
         ) : filtered.length === 0 ? (
           <div className="px-5 py-14 text-center">
             <HandCoins className="mx-auto text-[#8ca18d]" size={26} />
             <p className="mt-3 text-sm font-semibold text-[#405046]">
-              {status === "due" && !search ? "No one owes you money 🎉" : "No customers found"}
+              {status === "due" && !search ? t("No one owes you money 🎉") : t("No customers found")}
             </p>
             <p className="mt-1 text-xs text-[#8a938c]">
-              {status === "due" && !search ? "All dues are collected." : "Try another name or filter."}
+              {status === "due" && !search ? t("All dues are collected.") : t("Try another name or filter.")}
             </p>
           </div>
         ) : (
@@ -6133,14 +6238,14 @@ function PaymentsDueLedgerPage({
               <table className="w-full min-w-[1080px] text-left text-xs">
                 <thead className="border-b border-[#eef0eb] bg-[#fbfcfa] text-[11px] font-semibold uppercase tracking-[0.1em] text-[#919a92]">
                   <tr>
-                    <th className="px-5 py-3">Customer</th>
-                    <th className="px-3 py-3 text-right">Old balance</th>
-                    <th className="px-3 py-3 text-right">Total bills</th>
-                    <th className="px-3 py-3 text-right">Paid</th>
-                    <th className="px-3 py-3 text-right">Due</th>
-                    <th className="px-3 py-3 text-right">Advance</th>
-                    <th className="px-3 py-3">Last paid</th>
-                    <th className="px-5 py-3 text-right">Actions</th>
+                    <th className="px-5 py-3">{t("Customer")}</th>
+                    <th className="px-3 py-3 text-right">{t("Old balance")}</th>
+                    <th className="px-3 py-3 text-right">{t("Total bills")}</th>
+                    <th className="px-3 py-3 text-right">{t("Paid")}</th>
+                    <th className="px-3 py-3 text-right">{t("Due")}</th>
+                    <th className="px-3 py-3 text-right">{t("Advance")}</th>
+                    <th className="px-3 py-3">{t("Last paid")}</th>
+                    <th className="px-5 py-3 text-right">{t("Actions")}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eef0eb]">
@@ -6159,14 +6264,14 @@ function PaymentsDueLedgerPage({
                               {customer.name}
                             </span>
                             <span className="mt-0.5 block text-xs text-[#8e9891]">
-                              {customer.phone || "No phone"}
+                              {customer.phone || t("No phone")}
                             </span>
                           </button>
                         </td>
                         <td className="px-3 py-3.5 text-right">
                           <button
                             type="button"
-                            title="Set or correct old balance"
+                            title={t("Set or correct old balance")}
                             onClick={() => onOpeningBalance(customer)}
                             className="rounded-md px-1.5 py-0.5 font-medium text-[#8b6139] hover:bg-[#f8f1e7]"
                           >
@@ -6206,13 +6311,13 @@ function PaymentsDueLedgerPage({
                               onClick={() => onReceivePayment(customer)}
                             >
                               <Banknote size={14} />
-                              Receive
+                              {t("Receive")}
                             </button>
-                            <IconAction label="History" onClick={() => onViewLedger(customer)}>
+                            <IconAction label={t("History")} onClick={() => onViewLedger(customer)}>
                               <BookOpen size={16} />
                             </IconAction>
                             {due > 0 && (
-                              <IconAction label="WhatsApp reminder" onClick={() => onReminder(customer)}>
+                              <IconAction label={t("WhatsApp reminder")} onClick={() => onReminder(customer)}>
                                 <MessageCircle size={16} />
                               </IconAction>
                             )}
@@ -6247,8 +6352,8 @@ function PaymentsDueLedgerPage({
                         </span>
                         <span className="mt-0.5 block truncate text-xs text-[#86918a]">
                           {customer.last_payment_date
-                            ? `Last paid ${formatShortDate(customer.last_payment_date)}`
-                            : "No payment yet"}
+                            ? t("Last paid {date}", { date: formatShortDate(customer.last_payment_date) })
+                            : t("No payment yet")}
                         </span>
                       </span>
                       <span className="shrink-0 text-right">
@@ -6264,19 +6369,19 @@ function PaymentsDueLedgerPage({
                             due > 0 ? "text-red-400" : advance > 0 ? "text-sky-500" : "text-emerald-600"
                           }`}
                         >
-                          {due > 0 ? "Due" : advance > 0 ? "Advance" : "Paid"}
+                          {due > 0 ? t("Due") : advance > 0 ? t("Advance") : t("Paid")}
                         </span>
                       </span>
                     </button>
                     <div className="mt-3 flex items-center gap-x-4 gap-y-1 rounded-xl bg-[#f7f9f5] px-3 py-2 text-xs text-[#6f7b72]">
                       <span>
-                        Bills{" "}
+                        {t("Bills")}{" "}
                         <strong className="font-semibold text-[#334238]">
                           {formatMoney(customer.total_billed ?? 0)}
                         </strong>
                       </span>
                       <span>
-                        Paid{" "}
+                        {t("Paid")}{" "}
                         <strong className="font-semibold text-[#285d42]">
                           {formatMoney(customer.total_paid ?? 0)}
                         </strong>
@@ -6287,7 +6392,7 @@ function PaymentsDueLedgerPage({
                           onClick={() => onOpeningBalance(customer)}
                           className="ml-auto text-[#8b6139]"
                         >
-                          Old{" "}
+                          {t("Old")}{" "}
                           <strong className="font-semibold">{formatMoney(opening)}</strong>
                         </button>
                       )}
@@ -6299,7 +6404,7 @@ function PaymentsDueLedgerPage({
                         onClick={() => onReceivePayment(customer)}
                       >
                         <Banknote size={17} />
-                        Receive money
+                        {t("Receive money")}
                       </button>
                       <button
                         type="button"
@@ -6330,11 +6435,11 @@ function PaymentsDueLedgerPage({
           <div className="flex items-center justify-between gap-3 border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#8d968e] sm:px-5">
             <span>
               {filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}–
-              {Math.min(currentPage * pageSize, filtered.length)} of {filtered.length}
+              {Math.min(currentPage * pageSize, filtered.length)} {t("of")} {filtered.length}
             </span>
             <div className="flex items-center gap-2">
               <select
-                aria-label="Rows per page"
+                aria-label={t("Rows per page")}
                 className="hidden h-9 rounded-lg border border-[#e2e6df] bg-white px-2 text-xs sm:block"
                 value={pageSize}
                 onChange={(event) => setPageSize(Number(event.target.value))}
@@ -6344,7 +6449,7 @@ function PaymentsDueLedgerPage({
                 <option value={50}>50 / page</option>
               </select>
               <IconAction
-                label="Previous page"
+                label={t("Previous page")}
                 onClick={() => setPage((current) => Math.max(1, current - 1))}
               >
                 <ChevronDown size={17} className="rotate-90" />
@@ -6353,7 +6458,7 @@ function PaymentsDueLedgerPage({
                 {currentPage} / {pageCount}
               </span>
               <IconAction
-                label="Next page"
+                label={t("Next page")}
                 onClick={() => setPage((current) => Math.min(pageCount, current + 1))}
               >
                 <ChevronDown size={17} className="-rotate-90" />
@@ -6362,7 +6467,7 @@ function PaymentsDueLedgerPage({
           </div>
         ) : (
           <div className="border-t border-[#eef0eb] bg-[#fbfcfa] px-4 py-3 text-xs text-[#8d968e] sm:px-5">
-            {filtered.length} customer{filtered.length === 1 ? "" : "s"}
+            {t(filtered.length === 1 ? "{count} customer" : "{count} customers", { count: filtered.length })}
           </div>
         )}
       </div>
@@ -6390,10 +6495,9 @@ function OpeningBalanceForm({
   return (
     <form onSubmit={onSubmit} className="space-y-4">
       <p className="rounded-2xl bg-[#fffaf2] px-4 py-3 text-sm leading-5 text-[#8a6137]">
-        Money the customer owed <strong>before</strong> you started this app
-        (from your old notebook). Saving again replaces the old amount.
+        {t("Money the customer owed before you started this app (from your old notebook). Saving again replaces the old amount.")}
       </p>
-      <Field label="Customer" required asGroup>
+      <Field label={t("Customer")} required asGroup>
         <CustomerSelect
           customers={customers}
           selectedId={customerId}
@@ -6405,7 +6509,7 @@ function OpeningBalanceForm({
         <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#f6f8f4] px-3.5 py-3 text-xs">
           <div>
             <span className="block text-[11px] uppercase tracking-wider text-[#818d83]">
-              Old balance now
+              {t("Old balance now")}
             </span>
             <span className="mt-1 block font-semibold text-[#8b6139]">
               {formatOptionalMoney(customer.opening_balance)}
@@ -6413,7 +6517,7 @@ function OpeningBalanceForm({
           </div>
           <div className="text-right">
             <span className="block text-[11px] uppercase tracking-wider text-[#818d83]">
-              Total due now
+              {t("Total due now")}
             </span>
             <span className="mt-1 block font-semibold text-red-600">
               {formatOptionalMoney(customer.pending_balance)}
@@ -6422,7 +6526,7 @@ function OpeningBalanceForm({
         </div>
       )}
       <div className="grid grid-cols-2 gap-3">
-        <Field label="Old balance (₹)" required>
+        <Field label={t("Old balance (₹)")} required>
           <input
             key={customerId}
             className={inputClass}
@@ -6436,7 +6540,7 @@ function OpeningBalanceForm({
             placeholder="0"
           />
         </Field>
-        <Field label="As on date" required>
+        <Field label={t("As on date")} required>
           <input
             className={inputClass}
             name="effectiveDate"
@@ -6446,20 +6550,20 @@ function OpeningBalanceForm({
           />
         </Field>
       </div>
-      <Field label="Note">
+      <Field label={t("Note")}>
         <input
           className={inputClass}
           name="notes"
           maxLength={500}
           defaultValue=""
-          placeholder="e.g. From old notebook"
+          placeholder={t("e.g. From old notebook")}
         />
       </Field>
       <FormError message={error} />
       <ModalActions
         onCancel={onCancel}
         saving={saving}
-        submitLabel="Save"
+        submitLabel={t("Save")}
       />
     </form>
   );
@@ -6509,12 +6613,12 @@ function ReminderModal({
           <div>
             <p className="font-semibold text-[#29382e]">{customer.name}</p>
             <p className="mt-0.5 text-xs text-[#7f8981]">
-              {customer.phone || "No phone number saved"}
+              {customer.phone || t("No phone number saved")}
             </p>
           </div>
           <div className="text-right">
             <p className="text-[11px] uppercase tracking-wider text-[#818d83]">
-              Due
+              {t("Due")}
             </p>
             <p className="mt-0.5 font-bold text-red-600">{formatMoney(due)}</p>
           </div>
@@ -6522,18 +6626,16 @@ function ReminderModal({
       </div>
       {due <= 0 && (
         <ErrorNotice>
-          This customer has no outstanding due. Payment reminders are only
-          available when an amount is pending.
+          {t("This customer has no outstanding due. Payment reminders are only available when an amount is pending.")}
         </ErrorNotice>
       )}
       {!phone && (
         <ErrorNotice>
-          Add a valid phone number to this customer before creating a WhatsApp
-          reminder.
+          {t("Add a valid phone number to this customer before creating a WhatsApp reminder.")}
         </ErrorNotice>
       )}
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm font-medium text-[#48574c]">Language</p>
+        <p className="text-sm font-medium text-[#48574c]">{t("Language")}</p>
         <div className="flex rounded-xl border border-[#e2e6df] bg-white p-1">
           {(
             [
@@ -6556,7 +6658,7 @@ function ReminderModal({
           ))}
         </div>
       </div>
-      <Field label="Message (you can edit)">
+      <Field label={t("Message (you can edit)")}>
         <textarea
           className={`${inputClass} h-40 resize-none py-3`}
           value={message}
@@ -6565,11 +6667,11 @@ function ReminderModal({
         />
       </Field>
       <p className="rounded-lg border border-dashed border-[#dce5da] bg-[#fbfcfa] px-3 py-2 text-xs leading-4 text-[#77857a]">
-        Opens WhatsApp. Check the message, then press send.
+        {t("Opens WhatsApp. Check the message, then press send.")}
       </p>
       <div className="flex flex-col-reverse gap-2 border-t border-[#eef0eb] pt-4 sm:flex-row sm:justify-end">
         <button type="button" className={secondaryButton} onClick={onClose}>
-          Close
+          {t("Close")}
         </button>
         {whatsappHref && due > 0 ? (
           <a
@@ -6579,12 +6681,12 @@ function ReminderModal({
             className={primaryButton}
           >
             <MessageCircle size={15} />
-            Open WhatsApp
+            {t("Open WhatsApp")}
           </a>
         ) : (
           <button type="button" className={primaryButton} disabled>
             <MessageCircle size={15} />
-            Open WhatsApp
+            {t("Open WhatsApp")}
           </button>
         )}
       </div>
@@ -6593,6 +6695,7 @@ function ReminderModal({
 }
 
 function PaymentForm({
+  shop,
   customers,
   saving,
   error,
@@ -6600,6 +6703,7 @@ function PaymentForm({
   onCancel,
   initialCustomerId,
 }: {
+  shop: ShopSettings | null;
   customers: Customer[];
   saving: boolean;
   error: string;
@@ -6625,9 +6729,9 @@ function PaymentForm({
   return (
     <form onSubmit={onSubmit} className="space-y-5">
       {customers.length === 0 && (
-        <ErrorNotice>Add a customer first.</ErrorNotice>
+        <ErrorNotice>{t("Add a customer first.")}</ErrorNotice>
       )}
-      <Field label="From customer" required asGroup>
+      <Field label={t("From customer")} required asGroup>
         <CustomerSelect
           customers={customers}
           selectedId={customerId}
@@ -6645,7 +6749,7 @@ function PaymentForm({
           <span
             className={`text-sm font-semibold ${pendingDue > 0 ? "text-[#a3503f]" : "text-[#2f6f95]"}`}
           >
-            {pendingDue > 0 ? "Due now" : currentAdvance > 0 ? "Advance now" : "No due"}
+            {pendingDue > 0 ? t("Due now") : currentAdvance > 0 ? t("Advance now") : t("No due")}
           </span>
           <span
             className={`text-xl font-bold tabular-nums ${pendingDue > 0 ? "text-red-600" : "text-sky-700"}`}
@@ -6658,7 +6762,7 @@ function PaymentForm({
       <div>
         <div className="flex items-end justify-between gap-2">
           <label htmlFor="payment-amount" className="text-sm font-medium text-[#48574c]">
-            Amount received (₹) <span className="text-[#ad6a42]">*</span>
+            {t("Amount received (₹)")} <span className="text-[#ad6a42]">*</span>
           </label>
           {pendingDue > 0 && (
             <button
@@ -6666,7 +6770,7 @@ function PaymentForm({
               onClick={() => setAmount(String(pendingDue))}
               className="h-8 rounded-full border border-[#cfe0cc] bg-[#f2f8f1] px-3 text-xs font-semibold text-[#285d42] active:scale-95"
             >
-              Full due
+              {t("Full due")}
             </button>
           )}
         </div>
@@ -6686,10 +6790,10 @@ function PaymentForm({
         <div className="mt-2 grid grid-cols-4 gap-1.5">
           {(
             [
-              ["cash", "Cash"],
+              ["cash", t("Cash")],
               ["upi", "UPI"],
-              ["bank", "Bank"],
-              ["other", "Other"],
+              ["bank", t("Bank")],
+              ["other", t("Other")],
             ] as const
           ).map(([method, label]) => (
             <button
@@ -6708,6 +6812,7 @@ function PaymentForm({
           ))}
         </div>
         <input type="hidden" name="paymentMethod" value={paymentMethod} />
+        {paymentMethod === "upi" && <UpiQr shop={shop} amount={paymentAmount} />}
         {customer && paymentAmount > 0 && (
           <p
             className={`mt-2 rounded-xl px-3 py-2 text-sm font-semibold ${
@@ -6719,15 +6824,15 @@ function PaymentForm({
             }`}
           >
             {remainingDue > 0
-              ? `${formatMoney(remainingDue)} will still be due`
+              ? t("{amount} will still be due", { amount: formatMoney(remainingDue) })
               : advanceAdded > 0
-                ? `${pendingDue > 0 ? "Due cleared ✓ · " : ""}${formatMoney(advanceAdded)} kept as advance${currentAdvance > 0 ? ` (total ${formatMoney(advanceAfter)})` : ""}`
-                : "Due fully cleared ✓"}
+                ? `${pendingDue > 0 ? `${t("Due cleared ✓")} · ` : ""}${t("{amount} kept as advance", { amount: formatMoney(advanceAdded) })}${currentAdvance > 0 ? ` (${t("total {amount}", { amount: formatMoney(advanceAfter) })})` : ""}`
+                : t("Due fully cleared ✓")}
           </p>
         )}
         {appliedToDue > 0 && remainingDue > 0 && (
           <p className="mt-1 px-1 text-xs text-[#8a948c]">
-            {formatMoney(appliedToDue)} goes to the due.
+            {t("{amount} goes to the due.", { amount: formatMoney(appliedToDue) })}
           </p>
         )}
       </div>
@@ -6739,7 +6844,7 @@ function PaymentForm({
           onClick={() => setShowMore((current) => !current)}
           className="flex w-full items-center justify-between rounded-xl px-1 py-1 text-sm font-semibold text-[#516056]"
         >
-          More options (date, UPI ref, note)
+          {t("More options (date, UPI ref, note)")}
           <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
         </button>
         <div
@@ -6747,7 +6852,7 @@ function PaymentForm({
           onInvalidCapture={() => setShowMore(true)}
           className="mt-2 space-y-3"
         >
-          <Field label="Date & time" required>
+          <Field label={t("Date & time")} required>
             <input
               className={inputClass}
               type="datetime-local"
@@ -6757,20 +6862,20 @@ function PaymentForm({
               required
             />
           </Field>
-          <Field label="UPI / bank reference">
+          <Field label={t("UPI / bank reference")}>
             <input
               className={inputClass}
               name="reference"
               maxLength={160}
-              placeholder="Optional"
+              placeholder={t("Optional")}
             />
           </Field>
-          <Field label="Note">
+          <Field label={t("Note")}>
             <input
               className={inputClass}
               name="notes"
               maxLength={500}
-              placeholder="Optional"
+              placeholder={t("Optional")}
             />
           </Field>
         </div>
@@ -6780,7 +6885,7 @@ function PaymentForm({
       <ModalActions
         onCancel={onCancel}
         saving={saving}
-        submitLabel="Save payment"
+        submitLabel={t("Save payment")}
       />
     </form>
   );
@@ -6851,19 +6956,19 @@ function LedgerView({
   });
 
   const entryTypeLabel = (entry: LedgerEntry) => {
-    if (entry.kind === "opening") return "Old balance";
+    if (entry.kind === "opening") return t("Old balance");
     if (entry.kind === "sale") {
-      if (entry.credit_applied > 0) return "Sale (advance used)";
-      if (entry.overpaid_amount > 0) return "Sale (extra paid)";
-      if (entry.credit >= entry.debit) return "Sale (fully paid)";
-      if (entry.credit > 0) return "Sale (part paid)";
-      return "Sale (not paid)";
+      if (entry.credit_applied > 0) return t("Sale (advance used)");
+      if (entry.overpaid_amount > 0) return t("Sale (extra paid)");
+      if (entry.credit >= entry.debit) return t("Sale (fully paid)");
+      if (entry.credit > 0) return t("Sale (part paid)");
+      return t("Sale (not paid)");
     }
-    return "Payment received";
+    return t("Payment received");
   };
 
   const entryTime = (entry: LedgerEntry) =>
-    new Intl.DateTimeFormat("en-IN", {
+    new Intl.DateTimeFormat(dateLocale(), {
       hour: "2-digit",
       minute: "2-digit",
     }).format(new Date(entry.paid_at));
@@ -6872,15 +6977,15 @@ function LedgerView({
     downloadCsv(
       `ledger-${customer.name.replace(/[^a-z0-9]+/gi, "-")}-${today()}.csv`,
       [
-        "Date",
+        t("Date"),
         "Time",
         "Transaction ID",
         "Transaction type",
         "Description",
         "Sale / payment reference",
         "Payment method",
-        "Bill amount",
-        "Paid",
+        t("Bill amount"),
+        t("Paid"),
         "Balance after (due +, advance -)",
       ],
       filteredEntries.map((entry) => [
@@ -6926,10 +7031,10 @@ function LedgerView({
         @media print{button{display:none}}
       </style></head><body>
       <h1>Karumbu Sakkarai · Customer account</h1>
-      <div class="meta">${escapeHtml(customer.name)} · ${escapeHtml(customer.phone || "No phone")} · Generated ${escapeHtml(new Date().toLocaleString("en-IN"))}</div>
+      <div class="meta">${escapeHtml(customer.name)} · ${escapeHtml(customer.phone || t("No phone"))} · Generated ${escapeHtml(new Date().toLocaleString("en-IN"))}</div>
       <div class="sum">Due: ${escapeHtml(formatMoney(customer.pending_balance ?? 0))} &nbsp; | &nbsp; Advance: ${escapeHtml(formatMoney(customer.advance_balance ?? 0))}</div>
-      <table><thead><tr><th>Date</th><th>Transaction</th><th>Reference</th><th>Method</th><th class="num">Bill</th><th class="num">Paid</th><th class="num">Balance after</th></tr></thead><tbody>${rows}</tbody></table>
-      <div class="print"><button onclick="window.print()">Print</button></div>
+      <table><thead><tr><th>${t("Date")}</th><th>Transaction</th><th>Reference</th><th>Method</th><th class="num">${t("Bill")}</th><th class="num">${t("Paid")}</th><th class="num">${t("Balance after")}</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="print"><button onclick="window.print()">${t("Print")}</button></div>
       </body></html>`);
     printWindow.document.close();
     printWindow.focus();
@@ -6958,7 +7063,7 @@ function LedgerView({
             {customer.name}
           </p>
           <p className="truncate text-xs text-[#7d887f]">
-            {customer.phone || "No phone"}
+            {customer.phone || t("No phone")}
           </p>
         </div>
         <div className="shrink-0 text-right">
@@ -6980,7 +7085,7 @@ function LedgerView({
               hasDue ? "text-red-400" : hasAdvance ? "text-sky-500" : "text-emerald-600"
             }`}
           >
-            {hasDue ? "Due" : hasAdvance ? "Advance" : "Settled"}
+            {hasDue ? t("Due") : hasAdvance ? t("Advance") : t("Settled")}
           </p>
         </div>
       </div>
@@ -6992,12 +7097,12 @@ function LedgerView({
           onClick={onReceivePayment}
         >
           <Banknote size={17} />
-          Receive money
+          {t("Receive money")}
         </button>
         <button
           type="button"
-          aria-label="WhatsApp reminder"
-          title="WhatsApp reminder"
+          aria-label={t("WhatsApp reminder")}
+          title={t("WhatsApp reminder")}
           disabled={!hasDue}
           onClick={onReminder}
           className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#cfe6d4] bg-[#f2faf3] text-[#1f8a4c] transition active:scale-95 disabled:opacity-35"
@@ -7006,8 +7111,8 @@ function LedgerView({
         </button>
         <button
           type="button"
-          aria-label="Print"
-          title="Print"
+          aria-label={t("Print")}
+          title={t("Print")}
           onClick={printLedger}
           disabled={loading || filteredEntries.length === 0}
           className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95 disabled:opacity-40"
@@ -7016,8 +7121,8 @@ function LedgerView({
         </button>
         <button
           type="button"
-          aria-label="Download as Excel (CSV)"
-          title="Download as Excel (CSV)"
+          aria-label={t("Download as Excel (CSV)")}
+          title={t("Download as Excel (CSV)")}
           onClick={exportLedger}
           disabled={filteredEntries.length === 0}
           className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95 disabled:opacity-40"
@@ -7030,10 +7135,10 @@ function LedgerView({
         <div className="-mx-1 flex flex-1 gap-1.5 overflow-x-auto px-1 [scrollbar-width:none]">
           {(
             [
-              ["all", "All"],
-              ["sale", "Sales"],
-              ["payment", "Payments"],
-              ["opening", "Old balance"],
+              ["all", t("All")],
+              ["sale", t("Sales")],
+              ["payment", t("Payments")],
+              ["opening", t("Old balance")],
             ] as const
           ).map(([value, label]) => (
             <button
@@ -7053,7 +7158,7 @@ function LedgerView({
         </div>
         <button
           type="button"
-          aria-label="More filters"
+          aria-label={t("More filters")}
           aria-expanded={showFilters}
           onClick={() => setShowFilters((current) => !current)}
           className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition ${
@@ -7078,11 +7183,11 @@ function LedgerView({
             className={`${inputClass} col-span-2 !mt-0`}
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search note or UPI ref"
-            aria-label="Search"
+            placeholder={t("Search note or UPI ref")}
+            aria-label={t("Search")}
           />
           <label className="text-xs font-semibold text-[#6d7a71]">
-            From
+            {t("From")}
             <input
               type="date"
               className={`${inputClass} !mt-1`}
@@ -7091,7 +7196,7 @@ function LedgerView({
             />
           </label>
           <label className="text-xs font-semibold text-[#6d7a71]">
-            To
+            {t("To")}
             <input
               type="date"
               className={`${inputClass} !mt-1`}
@@ -7100,7 +7205,7 @@ function LedgerView({
             />
           </label>
           <label className="col-span-2 text-xs font-semibold text-[#6d7a71]">
-            Paid by
+            {t("Paid by")}
             <select
               className={`${inputClass} !mt-1`}
               value={methodFilter}
@@ -7108,11 +7213,11 @@ function LedgerView({
                 setMethodFilter(event.target.value as "all" | PaymentMethod)
               }
             >
-              <option value="all">Any method</option>
-              <option value="cash">Cash</option>
+              <option value="all">{t("Any method")}</option>
+              <option value="cash">{t("Cash")}</option>
               <option value="upi">UPI</option>
-              <option value="bank">Bank</option>
-              <option value="other">Other</option>
+              <option value="bank">{t("Bank")}</option>
+              <option value="other">{t("Other")}</option>
             </select>
           </label>
           {extraFilters > 0 && (
@@ -7126,7 +7231,7 @@ function LedgerView({
                 setMethodFilter("all");
               }}
             >
-              Clear filters
+              {t("Clear filters")}
             </button>
           )}
         </div>
@@ -7140,15 +7245,12 @@ function LedgerView({
 
       <div className="mt-3 overflow-hidden rounded-2xl border border-[#eceee9]">
         {loading ? (
-          <div className="flex items-center justify-center gap-2 py-12 text-sm text-[#7c867e]">
-            <LoaderCircle size={17} className="animate-spin" />
-            Loading history…
-          </div>
+          <SkeletonRows label={t("Loading history…")} />
         ) : filteredEntries.length === 0 ? (
           <div className="py-10 text-center">
             <BookOpen className="mx-auto text-[#8ca18d]" size={22} />
             <p className="mt-2 text-sm font-semibold text-[#405046]">
-              {entries.length === 0 ? "Nothing here yet" : "Nothing matches"}
+              {entries.length === 0 ? t("Nothing here yet") : t("Nothing matches")}
             </p>
           </div>
         ) : (
@@ -7181,11 +7283,11 @@ function LedgerView({
                       <p className="truncate text-sm font-semibold text-[#2f3f33]">
                         {isSale
                           ? entry.sale_unit === "bulk"
-                            ? `Sale · ${entry.sale_quantity} kg`
-                            : `Sale · ${entry.sale_quantity} × ${entry.sale_unit}`
+                            ? t("Sale · {items}", { items: `${entry.sale_quantity} ${t("kg")}` })
+                            : t("Sale · {items}", { items: `${entry.sale_quantity} × ${entry.sale_unit}` })
                           : isOpening
-                            ? "Old balance"
-                            : `Paid · ${entry.payment_method ? paymentMethodLabel(entry.payment_method) : "Cash"}`}
+                            ? t("Old balance")
+                            : t("Paid · {method}", { method: paymentMethodLabel(entry.payment_method ?? "cash") })}
                       </p>
                       <p
                         className={`shrink-0 text-sm font-bold tabular-nums ${
@@ -7202,18 +7304,18 @@ function LedgerView({
                         {formatShortDate(entry.date)} · {entryTime(entry)}
                         {isSale && entry.credit > 0 && (
                           <span className="text-[#285d42]">
-                            {" "}· paid {formatMoney(entry.credit)}
+                            {" "}{t("· paid")} {formatMoney(entry.credit)}
                           </span>
                         )}
                         {entry.reference && (
-                          <span className="block truncate">Ref: {entry.reference}</span>
+                          <span className="block truncate">{t("Ref:")} {entry.reference}</span>
                         )}
                         {isSale && ledgerAdvanceNote(entry) && (
                           <span className="block text-sky-700">{ledgerAdvanceNote(entry)}</span>
                         )}
                         {entry.kind === "payment" && (
                           <DeleteButton
-                            label="Delete payment"
+                            label={t("Delete payment")}
                             onClick={() => onDeletePayment(entry)}
                           />
                         )}
@@ -7238,10 +7340,10 @@ function LedgerView({
         )}
         {filteredEntries.length > 0 && (
           <div className="flex items-center justify-between gap-2 border-t border-[#eef0eb] bg-[#fafbf8] px-3.5 py-2.5 text-xs text-[#6f7b72]">
-            <span>{filteredEntries.length} entries</span>
+            <span>{t("{count} entries", { count: filteredEntries.length })}</span>
             <span>
-              Bills <strong className="text-[#334238]">{formatMoney(totalDebit)}</strong>
-              {" · "}Paid <strong className="text-[#285d42]">{formatMoney(totalCredit)}</strong>
+              {t("Bills")} <strong className="text-[#334238]">{formatMoney(totalDebit)}</strong>
+              {" · "}{t("Paid")} <strong className="text-[#285d42]">{formatMoney(totalCredit)}</strong>
             </span>
           </div>
         )}
