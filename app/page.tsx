@@ -10,6 +10,7 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  ChevronRight,
   CircleHelp,
   Download,
   Edit,
@@ -54,6 +55,7 @@ import {
   deletePayment,
   deleteStockEntry,
   fetchCustomerLedger,
+  fetchSale,
   fetchSalesHistory,
   fetchStockOverview,
   getBusinessDate,
@@ -167,6 +169,8 @@ function safeWhatsAppPhone(phone: string | null) {
 /** The Sales page loads this many days first; "Show all" loads the rest. */
 const RECENT_SALES_DAYS = 90;
 
+const SALE_SAVED = "Sale saved ✓";
+
 const NAV_ITEMS = [
   { tab: "overview", label: "Home", short: "Home", title: "Home", icon: LayoutDashboard },
   { tab: "customers", label: "Customers", short: "People", title: "Customers", icon: Users },
@@ -252,6 +256,7 @@ export default function Home() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+  const [savedSale, setSavedSale] = useState<SaleRecord | null>(null);
   const [activeTab, setActiveTab] = useState<
     (typeof NAV_ITEMS)[number]["tab"]
   >("overview");
@@ -292,7 +297,11 @@ export default function Home() {
 
   useEffect(() => {
     if (!successMessage) return;
-    const timer = window.setTimeout(() => setSuccessMessage(""), 4500);
+    const timer = window.setTimeout(
+      () => setSuccessMessage(""),
+      // Longer after a sale: there is a "Send bill" button to tap.
+      successMessage === SALE_SAVED ? 10_000 : 4500,
+    );
     return () => window.clearTimeout(timer);
   }, [successMessage]);
 
@@ -493,6 +502,13 @@ export default function Home() {
   const dailySales = dashboardData ? dailyTotals?.sales ?? 0 : null;
   const dailyCollection = dashboardData ? dailyTotals?.collection ?? 0 : null;
 
+  const savedSaleWhatsAppUrl = savedSale
+    ? getBillWhatsAppUrl(
+        savedSale,
+        customers.find((customer) => customer.id === savedSale.customer_id),
+      )
+    : null;
+
   const monthKey = businessDate.slice(0, 7);
   const monthLabel = new Intl.DateTimeFormat("en-IN", {
     month: "long",
@@ -543,6 +559,7 @@ export default function Home() {
     setSelectedSale(null);
     setSaleFormCustomerId("");
     requestId.current = newRequestId();
+    formDirty.current = false;
     setModal(kind);
     if ((kind === "ledger" || kind === "customer-details") && customer) {
       openLedgerFor(customer.id);
@@ -565,8 +582,64 @@ export default function Home() {
     setSuccessMessage("");
     setSelectedCustomer(null);
     setSelectedSale(sale);
+    formDirty.current = false;
     setModal(kind);
   }
+
+  // Set once something is typed in the open form.
+  const formDirty = useRef(false);
+
+  /** Close by back button, backdrop or Escape: easy to do by accident. */
+  function dismissModal() {
+    if (saving) return;
+    if (formDirty.current && !window.confirm("Close without saving?")) return;
+    closeModal();
+  }
+
+  // Phone back button: close what is on top instead of leaving the app. While
+  // anything is open, one extra history entry is there for "back" to use up.
+  const layerOpen =
+    authenticated &&
+    (modal !== null ||
+      mobileMenu ||
+      viewingCustomer !== null ||
+      activeTab !== "overview");
+  const backEntry = useRef(false);
+  const ignorePop = useRef(false);
+  const [backPresses, setBackPresses] = useState(0);
+  const goBack = useRef(() => {});
+  goBack.current = () => {
+    if (modal) dismissModal();
+    else if (mobileMenu) setMobileMenu(false);
+    else if (viewingCustomer) closeCustomerPage();
+    else setActiveTab("overview");
+  };
+  useEffect(() => {
+    const onPopState = () => {
+      if (ignorePop.current) {
+        ignorePop.current = false;
+        return;
+      }
+      if (!backEntry.current) return;
+      backEntry.current = false;
+      goBack.current();
+      // Re-run the effect below even when nothing closed (saving, or "stay").
+      setBackPresses((count) => count + 1);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+  useEffect(() => {
+    if (layerOpen && !backEntry.current) {
+      window.history.pushState(null, "");
+      backEntry.current = true;
+    } else if (!layerOpen && backEntry.current) {
+      // Closed from the screen: take our entry out again.
+      backEntry.current = false;
+      ignorePop.current = true;
+      window.history.back();
+    }
+  }, [layerOpen, backPresses]);
 
   function closeModal() {
     if (saving) return;
@@ -710,7 +783,7 @@ export default function Home() {
         createdCustomer = customer;
       }
 
-      await addDailySale({
+      const saved = await addDailySale({
         id: requestId.current,
         customerId,
         saleUnit,
@@ -722,11 +795,15 @@ export default function Home() {
         saleDate: String(form.get("saleDate") ?? today()),
         notes: String(form.get("notes") ?? ""),
       });
-      const customersRefreshed = await refreshSaleData();
+      const [customersRefreshed, savedRecord] = await Promise.all([
+        refreshSaleData(),
+        fetchSale(saved.id).catch(() => null),
+      ]);
+      setSavedSale(savedRecord);
       setModal(null);
       setSuccessMessage(
         customersRefreshed
-          ? "Sale saved ✓"
+          ? SALE_SAVED
           : "Saved, but the list did not reload. Tap refresh.",
       );
     } catch (error) {
@@ -1766,6 +1843,27 @@ export default function Home() {
             <Check size={13} strokeWidth={3} />
           </span>
           <span className="flex-1 leading-5">{successMessage}</span>
+          {successMessage === SALE_SAVED &&
+            savedSale &&
+            (savedSaleWhatsAppUrl ? (
+              <a
+                href={savedSaleWhatsAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="-my-2 inline-flex min-h-10 items-center gap-1.5 rounded-full bg-[#25a35a] px-3.5 text-xs font-bold text-white"
+              >
+                <MessageCircle size={15} />
+                Send bill
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="-my-2 min-h-10 rounded-full bg-white/15 px-3.5 text-xs font-bold text-white"
+                onClick={() => openSaleModal("receipt", savedSale)}
+              >
+                View bill
+              </button>
+            ))}
           <button
             type="button"
             aria-label="Dismiss notification"
@@ -1831,6 +1929,10 @@ export default function Home() {
         <Modal
           title={modalTitle(modal)}
           onClose={closeModal}
+          onDismiss={dismissModal}
+          onType={() => {
+            formDirty.current = true;
+          }}
           maxWidth={modal === "customer-details" ? "max-w-2xl" : "max-w-lg"}
         >
           {modal === "customer" && (
@@ -2057,7 +2159,8 @@ export default function Home() {
               customer={customers.find(
                 (customer) => customer.id === selectedSale.customer_id,
               )}
-              onClose={closeModal}
+              onEdit={() => openSaleModal("edit-sale", selectedSale)}
+              onCancel={() => openSaleModal("cancel-sale", selectedSale)}
             />
           )}
 
@@ -3757,10 +3860,14 @@ function StockAlerts({
     summary: data?.units[unit],
   }));
   const alerts = units.filter(({ meta, summary }) => {
-    if (!summary) return false;
+    // Never stocked: the shop does not track this size, so nothing ran out.
+    if (!summary?.trackingSince) return false;
     const threshold = meta.isBulk ? 10 : 20;
     return summary.remaining <= threshold;
   });
+
+  const tracking =
+    data?.available && units.some(({ summary }) => summary?.trackingSince);
 
   return (
     <section className="flex flex-col rounded-[22px] border border-[#e8ece5] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5">
@@ -3770,7 +3877,7 @@ function StockAlerts({
             <h3 className="text-base font-semibold tracking-[-0.02em] text-[#29382e]">
               Stock
             </h3>
-            {data?.available && (
+            {tracking && (
               <span
                 className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                   alerts.length
@@ -3796,7 +3903,7 @@ function StockAlerts({
           <LoaderCircle size={16} className="animate-spin" />
           Checking stock…
         </div>
-      ) : !data?.available ? (
+      ) : !tracking ? (
         <div className="mt-4 flex-1 rounded-xl border border-dashed border-[#e2e6df] bg-[#fafbf9] px-4 py-6 text-center">
           <p className="text-sm font-semibold text-[#405046]">
             Stock tracking is not set up
@@ -4515,13 +4622,13 @@ function SalesManagement({
               const discount = Number(sale.discount_amount);
 
               return (
-                <li key={sale.id} className={`px-4 py-3.5 ${isCancelled ? "opacity-70" : ""}`}>
+                <li key={sale.id} className={isCancelled ? "opacity-70" : ""}>
                   <button
                     type="button"
                     onClick={() => onReceipt(sale)}
-                    className="flex w-full items-start justify-between gap-3 text-left"
+                    className="flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[#f6f8f4]"
                   >
-                    <span className="min-w-0">
+                    <span className="min-w-0 flex-1">
                       <span className="block truncate text-[15px] font-semibold text-[#25372c]">
                         {customer?.name ?? "Customer"}
                       </span>
@@ -4539,35 +4646,16 @@ function SalesManagement({
                       >
                         {formatMoney(Number(sale.total_amount))}
                       </span>
-                      {currentDue > 0 && !isCancelled && (
-                        <span className="block text-xs font-semibold text-red-600 tabular-nums">
-                          {formatMoney(currentDue)} due
-                        </span>
-                      )}
+                      <span
+                        className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${status.className}`}
+                      >
+                        {currentDue > 0 && !isCancelled
+                          ? `${formatMoney(currentDue)} due`
+                          : status.label}
+                      </span>
                     </span>
+                    <ChevronRight size={16} className="shrink-0 text-[#b3bbb4]" />
                   </button>
-                  <div className="mt-2.5 flex items-center justify-between gap-2">
-                    <span
-                      className={`rounded-full px-2.5 py-1 text-xs font-semibold ${status.className}`}
-                    >
-                      {status.label}
-                    </span>
-                    <span className="flex items-center gap-1.5">
-                      <IconAction label="Receipt" onClick={() => onReceipt(sale)}>
-                        <Printer size={17} />
-                      </IconAction>
-                      {!isCancelled && (
-                        <>
-                          <IconAction label="Edit sale" onClick={() => onEdit(sale)}>
-                            <Edit size={17} />
-                          </IconAction>
-                          <IconAction label="Cancel sale" tone="danger" onClick={() => onCancel(sale)}>
-                            <Ban size={17} />
-                          </IconAction>
-                        </>
-                      )}
-                    </span>
-                  </div>
                 </li>
               );
             })}
@@ -4588,11 +4676,13 @@ function SalesManagement({
 function ReceiptView({
   sale,
   customer,
-  onClose,
+  onEdit,
+  onCancel,
 }: {
   sale: SaleRecord;
   customer: Customer | undefined;
-  onClose: () => void;
+  onEdit: () => void;
+  onCancel: () => void;
 }) {
   const total = Number(sale.total_amount);
   const discount = Number(sale.discount_amount);
@@ -4601,6 +4691,7 @@ function ReceiptView({
   const creditUsed = Number(sale.credit_applied ?? 0);
   const paid = Number(sale.amount_paid) + overpaid;
   const balance = Number(sale.balance);
+  const whatsappUrl = getBillWhatsAppUrl(sale, customer);
 
   return (
     <div className="space-y-4">
@@ -4717,21 +4808,81 @@ function ReceiptView({
           Thank you!
         </p>
       </div>
-      <div className="grid grid-cols-2 gap-2 sm:flex sm:justify-end">
-        <button type="button" className={secondaryButton} onClick={onClose}>
-          Close
-        </button>
+      {whatsappUrl ? (
+        <a
+          href={whatsappUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex h-12 items-center justify-center gap-2 rounded-xl bg-[#1f8a4c] text-sm font-semibold text-white transition active:scale-[0.98]"
+        >
+          <MessageCircle size={18} />
+          Send bill on WhatsApp
+        </a>
+      ) : (
+        <p className="rounded-xl bg-[#f6f8f4] px-4 py-3 text-center text-xs text-[#7a857d]">
+          Add a phone number to this customer to send the bill on WhatsApp.
+        </p>
+      )}
+      <div
+        className={`grid gap-2 ${sale.status === "completed" ? "grid-cols-3" : "grid-cols-1"}`}
+      >
         <button
           type="button"
-          className={primaryButton}
+          className={secondaryButton}
           onClick={() => printReceipt(sale, customer)}
         >
           <Printer size={15} />
           Print
         </button>
+        {sale.status === "completed" && (
+          <>
+            <button type="button" className={secondaryButton} onClick={onEdit}>
+              <Edit size={15} />
+              Edit
+            </button>
+            <button
+              type="button"
+              className={`${secondaryButton} whitespace-nowrap !px-2 !text-[#b25543]`}
+              onClick={onCancel}
+            >
+              <Ban size={15} />
+              Cancel sale
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
+}
+
+/** wa.me link with the bill as text, or null without a usable phone number. */
+function getBillWhatsAppUrl(sale: SaleRecord, customer: Customer | undefined) {
+  const phone = safeWhatsAppPhone(customer?.phone ?? null);
+  if (!customer || !phone) return null;
+  const total = Number(sale.total_amount);
+  const discount = Number(sale.discount_amount);
+  const paid = Number(sale.amount_paid) + Number(sale.overpaid_amount);
+  const creditUsed = Number(sale.credit_applied);
+  const lines = [
+    `*Karumbu Sakkarai* - Bill #${sale.id.slice(0, 8).toUpperCase()}`,
+    `${customer.name} · ${formatDate(sale.sale_date)}`,
+    ...(sale.status === "cancelled" ? ["*CANCELLED*"] : []),
+    "",
+    `${saleItemsLabel(sale)} @ ${formatMoney(Number(sale.rate_per_unit))} = ${formatMoney(total + discount)}`,
+    ...(discount > 0 ? [`Discount: -${formatMoney(discount)}`] : []),
+    `*Bill total: ${formatMoney(total)}*`,
+    ...(creditUsed > 0 ? [`Advance used: ${formatMoney(creditUsed)}`] : []),
+    `Paid: ${formatMoney(paid)}${paid > 0 ? ` (${paymentMethodLabel(sale.payment_method)})` : ""}`,
+    ...(customer.pending_balance !== null && customer.pending_balance > 0
+      ? ["", `*Total due now (பாக்கி): ${formatMoney(customer.pending_balance)}*`]
+      : []),
+    ...(customer.advance_balance !== null && customer.advance_balance > 0
+      ? ["", `Advance with us (முன்பணம்): ${formatMoney(customer.advance_balance)}`]
+      : []),
+    "",
+    "நன்றி! Thank you!",
+  ];
+  return `https://wa.me/${phone}?text=${encodeURIComponent(lines.join("\n"))}`;
 }
 
 function escapeHtml(value: string) {
@@ -4824,22 +4975,26 @@ function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
 function Modal({
   title,
   onClose,
+  onDismiss,
+  onType,
   children,
   maxWidth = "max-w-[520px]",
 }: {
   title: string;
   onClose: () => void;
+  onDismiss: () => void;
+  onType: () => void;
   children: React.ReactNode;
   maxWidth?: string;
 }) {
   // Lock the page behind the sheet and close on Escape.
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCloseRef.current();
+      if (event.key === "Escape") onDismissRef.current();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => {
@@ -4852,13 +5007,17 @@ function Modal({
     <div
       className="modal-backdrop fixed inset-0 z-50 flex items-end justify-center bg-[#18231c]/40 p-0 backdrop-blur-[3px] sm:items-center sm:p-5"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) onDismiss();
       }}
     >
       <section
         role="dialog"
         aria-modal="true"
         aria-labelledby="modal-title"
+        onInput={(event) => {
+          const field = event.target as HTMLInputElement;
+          if (field.type !== "search" && field.closest("form")) onType();
+        }}
         className={`modal-sheet soft-scrollbar max-h-[92dvh] w-full ${maxWidth} overflow-y-auto overscroll-contain rounded-t-[28px] bg-white px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-2 shadow-[0_25px_80px_rgba(17,35,23,0.2)] sm:rounded-[24px] sm:p-7`}
       >
         <div
@@ -5266,7 +5425,14 @@ function SaleForm({
       ) / 100,
     );
   })();
-  const advanceApplied = Math.min(advanceAvailable, total);
+  // Same rule as update_sale: a bill keeps the advance it used when it was
+  // made. Only a bill fully covered by advance may use more when it grows.
+  const usedBefore = sale ? Number(sale.credit_applied) : 0;
+  const advanceApplied = !sale
+    ? Math.min(advanceAvailable, total)
+    : usedBefore < Number(sale.total_amount)
+      ? Math.min(usedBefore, total)
+      : Math.min(Math.max(advanceAvailable, usedBefore), total);
   const payableTotal = Math.max(0, Math.round((total - advanceApplied) * 100) / 100);
   const paidValue = Math.max(0, Number(paid || 0));
   const balance = Math.max(0, Math.round((payableTotal - paidValue) * 100) / 100);
@@ -5448,7 +5614,7 @@ function SaleForm({
             </span>
           </div>
         )}
-        {advanceAvailable > advanceApplied && total === 0 && (
+        {!sale && advanceAvailable > advanceApplied && total === 0 && (
           <p className="mt-1 text-xs text-sky-700">
             {formatMoney(advanceAvailable)} advance available
           </p>
@@ -5538,7 +5704,11 @@ function SaleForm({
           More options (date, discount, note)
           <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
         </button>
-        <div hidden={!showMore} className="mt-2 space-y-3">
+        <div
+          hidden={!showMore}
+          onInvalidCapture={() => setShowMore(true)}
+          className="mt-2 space-y-3"
+        >
           <div className="grid grid-cols-2 gap-3">
             <Field label="Sale date" required>
               <input
@@ -5546,6 +5716,7 @@ function SaleForm({
                 type="date"
                 name="saleDate"
                 defaultValue={sale?.sale_date ?? today()}
+                max={today()}
                 required
               />
             </Field>
@@ -5758,34 +5929,37 @@ function PaymentsDueLedgerPage({
 
   return (
     <section className="mt-4 space-y-4 sm:mt-6 sm:space-y-5">
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
-        <div className="col-span-2 rounded-[22px] border border-[#f1dcd7] bg-gradient-to-br from-white to-[#fff6f4] p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5 xl:col-span-1">
-          <p className="text-xs font-semibold text-[#8a6a64]">Total due to collect</p>
-          <p className="mt-1 text-3xl font-bold tracking-[-0.04em] text-red-600 tabular-nums">
-            {formatMetric(summary?.outstanding, loading, stale)}
-          </p>
-          <p className="mt-1 text-xs text-[#9a8a86]">
-            {summary?.dueCustomerCount != null && !stale && !loading
-              ? `${summary.dueCustomerCount} customer${summary.dueCustomerCount === 1 ? "" : "s"} owe money (old balance included)`
-              : " "}
-          </p>
+      <div className="rounded-[22px] border border-[#f1dcd7] bg-gradient-to-br from-white to-[#fff6f4] p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5">
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[#8a6a64]">Total due to collect</p>
+            <p className="mt-1 truncate text-3xl font-bold tracking-[-0.04em] text-red-600 tabular-nums">
+              {formatMetric(summary?.outstanding, loading, stale)}
+            </p>
+          </div>
+          {summary && !stale && !loading && (
+            <p className="shrink-0 text-xs text-[#8a7a76]">
+              {summary.dueCustomerCount} customer
+              {summary.dueCustomerCount === 1 ? "" : "s"}
+            </p>
+          )}
         </div>
-        <MiniStat
-          label="Received today"
-          value={formatMetric(summary?.collectedToday, loading, stale)}
-          tone="text-[#285d42]"
-        />
-        <MiniStat
-          label="Received this month"
-          value={formatMetric(summary?.collectedThisMonth, loading, stale)}
-          tone="text-[#285d42]"
-        />
-        <MiniStat
-          className="col-span-2 sm:col-span-1"
-          label="Advance with us"
-          value={formatMetric(summary?.totalAdvance, loading, stale)}
-          tone="text-sky-700"
-        />
+        <dl className="mt-3 grid grid-cols-3 divide-x divide-[#f1e2de] border-t border-[#f1e2de] pt-3">
+          {(
+            [
+              ["Received today", summary?.collectedToday, "text-[#285d42]"],
+              ["This month", summary?.collectedThisMonth, "text-[#285d42]"],
+              ["Advance with us", summary?.totalAdvance, "text-sky-700"],
+            ] as const
+          ).map(([label, value, tone]) => (
+            <div key={label} className="min-w-0 px-2 first:pl-0 last:pr-0">
+              <dt className="truncate text-[11px] text-[#7a847d]">{label}</dt>
+              <dd className={`mt-0.5 truncate text-[15px] font-bold tabular-nums ${tone}`}>
+                {formatMetric(value, loading, stale)}
+              </dd>
+            </div>
+          ))}
+        </dl>
       </div>
 
       <div className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
@@ -6196,29 +6370,6 @@ function PaymentsDueLedgerPage({
   );
 }
 
-function MiniStat({
-  label,
-  value,
-  tone,
-  className = "",
-}: {
-  label: string;
-  value: string;
-  tone: string;
-  className?: string;
-}) {
-  return (
-    <div
-      className={`min-w-0 rounded-[22px] border border-[#e8ece5] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5 ${className}`}
-    >
-      <p className="truncate text-xs font-semibold text-[#7a847d]">{label}</p>
-      <p className={`mt-1 truncate text-xl font-bold tracking-[-0.03em] tabular-nums ${tone}`}>
-        {value}
-      </p>
-    </div>
-  );
-}
-
 function OpeningBalanceForm({
   customers,
   saving,
@@ -6591,13 +6742,18 @@ function PaymentForm({
           More options (date, UPI ref, note)
           <ChevronDown size={17} className={`transition ${showMore ? "rotate-180" : ""}`} />
         </button>
-        <div hidden={!showMore} className="mt-2 space-y-3">
+        <div
+          hidden={!showMore}
+          onInvalidCapture={() => setShowMore(true)}
+          className="mt-2 space-y-3"
+        >
           <Field label="Date & time" required>
             <input
               className={inputClass}
               type="datetime-local"
               name="paidAt"
               defaultValue={localDateTimeInputValue()}
+              max={`${today()}T23:59`}
               required
             />
           </Field>

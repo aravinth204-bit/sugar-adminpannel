@@ -160,15 +160,6 @@ export type DashboardStats = {
   todaysCashCollected: number;
 };
 
-type LegacyLedgerPaymentRow = Pick<
-  Database["public"]["Tables"]["payments"]["Row"],
-  | "id"
-  | "payment_date"
-  | "amount"
-  | "notes"
-  | "created_at"
->;
-
 const QUERY_PAGE_SIZE = 500;
 const MAX_DASHBOARD_ROWS = 10_000;
 const SALE_COLUMNS =
@@ -511,6 +502,15 @@ export async function addDailySale(input: {
   return sale;
 }
 
+export async function fetchSale(saleId: string): Promise<SaleRecord> {
+  const { data, error } = await getSupabaseClient()
+    .from("sales")
+    .select(SALE_COLUMNS)
+    .eq("id", saleId)
+    .single();
+  return requireData(data, error);
+}
+
 export async function updateSale(input: {
   saleId: string;
   saleUnit: "500g" | "1kg" | "bulk";
@@ -709,55 +709,46 @@ export async function fetchCustomerLedger(
 ): Promise<LedgerEntry[]> {
   const supabase = getSupabaseClient();
   const [salesResult, paymentsResult, openingResult] = await Promise.all([
-    supabase
-      .from("sales")
-      .select(
-        "id, sale_date, quantity_kg, unit_price, sale_unit, sale_quantity, rate_per_unit, total_amount, amount_paid, overpaid_amount, credit_applied, balance, notes, payment_method, status, created_at",
-      )
-      .eq("customer_id", customerId),
-    supabase
-      .from("payments")
-      .select(
-        "id, payment_date, amount, notes, payment_method, reference, paid_at, created_at",
-      )
-      .eq("customer_id", customerId),
+    fetchAllPages(
+      async (from, to) =>
+        await supabase
+          .from("sales")
+          .select(
+            "id, sale_date, quantity_kg, unit_price, sale_unit, sale_quantity, rate_per_unit, total_amount, amount_paid, overpaid_amount, credit_applied, balance, notes, payment_method, status, created_at",
+            { count: from === 0 ? "exact" : undefined },
+          )
+          .eq("customer_id", customerId)
+          .order("id")
+          .range(from, to),
+      Infinity,
+    ),
+    fetchAllPages(
+      async (from, to) =>
+        await supabase
+          .from("payments")
+          .select(
+            "id, payment_date, amount, notes, payment_method, reference, paid_at, created_at",
+            { count: from === 0 ? "exact" : undefined },
+          )
+          .eq("customer_id", customerId)
+          .order("id")
+          .range(from, to),
+      Infinity,
+    ),
     supabase
       .from("customer_opening_balances")
       .select("id, amount, effective_date, notes, created_at")
       .eq("customer_id", customerId)
       .maybeSingle(),
   ]);
-  const sales = requireData(salesResult.data, salesResult.error);
-  let payments: (LegacyLedgerPaymentRow & {
-    payment_method: PaymentMethod;
-    reference: string | null;
-    paid_at: string;
-  })[];
-  if (paymentsResult.error) {
-    if (
-      paymentsResult.error.code === "42703" ||
-      paymentsResult.error.code === "PGRST204"
-    ) {
-      const legacyPayments = await supabase
-        .from("payments")
-        .select("id, payment_date, amount, notes, created_at")
-        .eq("customer_id", customerId);
-      payments = requireData(
-        legacyPayments.data,
-        legacyPayments.error,
-      ).map((payment) => ({
-        ...payment,
-        payment_method: "cash" as PaymentMethod,
-        reference: null,
-        paid_at: payment.created_at,
-      }));
-    } else {
-      throw new Error(paymentsResult.error.message);
-    }
-  } else {
-    payments = paymentsResult.data;
+  // A missing row would make every running balance after it wrong.
+  if (openingResult.error) throw toError(openingResult.error);
+  if (!salesResult.complete || !paymentsResult.complete) {
+    throw new Error("Some history did not load. Tap refresh to try again.");
   }
-  const opening = openingResult.error ? null : openingResult.data;
+  const sales = salesResult.rows;
+  const payments = paymentsResult.rows;
+  const opening = openingResult.data;
 
   const entries: LedgerEntry[] = [
     ...(opening && Number(opening.amount) > 0
