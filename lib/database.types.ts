@@ -230,6 +230,26 @@ export type Database = {
           balance: number;
         }[];
       };
+      add_sale_once: {
+        Args: {
+          p_id: string;
+          p_customer_id: string;
+          p_sale_unit: "500g" | "1kg" | "bulk";
+          p_quantity: number;
+          p_rate_per_unit: number;
+          p_amount_paid?: number;
+          p_sale_date?: string;
+          p_notes?: string | null;
+          p_discount?: number;
+          p_payment_method?: "cash" | "upi";
+        };
+        Returns: {
+          id: string;
+          total_amount: number;
+          amount_paid: number;
+          balance: number;
+        }[];
+      };
       update_sale: {
         Args: {
           p_sale_id: string;
@@ -253,8 +273,45 @@ export type Database = {
         Args: {
           p_sale_id: string;
           p_reason?: string | null;
+          p_cash_action?: "refunded" | "keep" | null;
         };
         Returns: undefined;
+      };
+      delete_customer: {
+        Args: { p_customer_id: string };
+        Returns: undefined;
+      };
+      delete_payment: {
+        Args: { p_payment_id: string };
+        Returns: undefined;
+      };
+      fetch_dashboard_summary: {
+        Args: Record<string, never>;
+        Returns: {
+          customers: {
+            id: string;
+            name: string;
+            phone: string | null;
+            address: string | null;
+            created_at: string;
+            total_billed: number;
+            total_paid: number;
+            pending_balance: number;
+            advance_balance: number;
+            opening_balance: number;
+            advance_adjustments: number;
+            last_payment_date: string | null;
+          }[];
+          daily_totals: Record<string, { sales: number; collection: number }>;
+        };
+      };
+      fetch_stock_sold: {
+        Args: Record<string, never>;
+        Returns: {
+          sale_unit: "500g" | "1kg" | "bulk";
+          sale_date: string;
+          sale_quantity: number;
+        }[];
       };
       fetch_dashboard_stats: {
         Args: { p_sale_date: string };
@@ -281,6 +338,7 @@ export type Database = {
           p_payment_method?: "cash" | "upi" | "bank" | "other";
           p_reference?: string | null;
           p_paid_at?: string;
+          p_id?: string;
         };
         Returns: string;
       };

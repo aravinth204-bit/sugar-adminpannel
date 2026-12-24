@@ -31,6 +31,7 @@ import {
   Search,
   ShoppingBag,
   SlidersHorizontal,
+  Trash2,
   Users,
   Wallet,
   X,
@@ -47,12 +48,17 @@ import {
   addCustomer,
   addDailySale,
   addStockEntry,
+  billAmount,
   cancelSale,
+  deleteCustomer,
+  deletePayment,
+  deleteStockEntry,
   fetchCustomerLedger,
   fetchSalesHistory,
   fetchStockOverview,
   getBusinessDate,
   getSupabaseClient,
+  newRequestId,
   recordStandalonePayment,
   setOpeningBalance,
   updateSale,
@@ -62,6 +68,7 @@ import {
   type LedgerEntry,
   type PaymentMethod,
   type SaleRecord,
+  type StockEntry,
   type StockOverview,
   type StockUnit,
 } from "@/lib/supabase";
@@ -157,6 +164,9 @@ function safeWhatsAppPhone(phone: string | null) {
   return "";
 }
 
+/** The Sales page loads this many days first; "Show all" loads the rest. */
+const RECENT_SALES_DAYS = 90;
+
 const NAV_ITEMS = [
   { tab: "overview", label: "Home", short: "Home", title: "Home", icon: LayoutDashboard },
   { tab: "customers", label: "Customers", short: "People", title: "Customers", icon: Users },
@@ -238,6 +248,7 @@ export default function Home() {
   const [salesHistory, setSalesHistory] = useState<SaleRecord[]>([]);
   const [salesHistoryLoading, setSalesHistoryLoading] = useState(false);
   const [salesHistoryError, setSalesHistoryError] = useState("");
+  const [showAllSales, setShowAllSales] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
@@ -314,7 +325,6 @@ export default function Home() {
       const result = await getCustomersWithBalance();
       setCustomers(result.customers);
       setDashboardData(result);
-      setDataError(result.warning ?? "");
       // Keep any open customer profile or details modal in sync with the
       // freshly calculated billed / paid / pending balances.
       setViewingCustomer((current) =>
@@ -329,7 +339,7 @@ export default function Home() {
             current)
           : current,
       );
-      return !result.warning;
+      return true;
     } catch (error) {
       setDataStale(true);
       setDataError(
@@ -373,7 +383,11 @@ export default function Home() {
     setSalesHistoryLoading(true);
     setSalesHistoryError("");
     try {
-      setSalesHistory(await fetchSalesHistory());
+      const since = new Date();
+      since.setDate(since.getDate() - RECENT_SALES_DAYS);
+      setSalesHistory(
+        await fetchSalesHistory(showAllSales ? null : getBusinessDate(since)),
+      );
     } catch (error) {
       setSalesHistoryError(
         error instanceof Error ? error.message : "Unable to load sales history.",
@@ -381,23 +395,58 @@ export default function Home() {
     } finally {
       setSalesHistoryLoading(false);
     }
-  }, []);
+  }, [showAllSales]);
 
   useEffect(() => {
     if (authenticated && activeTab === "sales") void refreshSalesHistory();
   }, [authenticated, activeTab, refreshSalesHistory]);
 
+  // The profile page and the ledger window share `ledger`. Only the customer
+  // opened last may fill it, so a slow reply for another customer is dropped.
+  const ledgerCustomerId = useRef<string | null>(null);
+  const ledgerRequest = useRef(0);
+
+  async function loadLedger(customerId: string): Promise<boolean> {
+    const request = ++ledgerRequest.current;
+    try {
+      const entries = await fetchCustomerLedger(customerId);
+      if (request === ledgerRequest.current) setLedger(entries);
+      return true;
+    } catch (error) {
+      if (request === ledgerRequest.current) {
+        setFormError(
+          error instanceof Error
+            ? error.message
+            : "Unable to load transaction history.",
+        );
+      }
+      return false;
+    } finally {
+      if (request === ledgerRequest.current) setLedgerLoading(false);
+    }
+  }
+
+  function openLedgerFor(customerId: string) {
+    ledgerCustomerId.current = customerId;
+    setLedger([]);
+    setLedgerLoading(true);
+    void loadLedger(customerId);
+  }
+
+  /** Reload the ledger on screen, if it belongs to this customer (or any). */
+  async function reloadLedger(customerId = ledgerCustomerId.current) {
+    if (!customerId || ledgerCustomerId.current !== customerId) return true;
+    return loadLedger(customerId);
+  }
+
   async function refreshSaleData() {
     const customersRefreshed = await refreshCustomers();
-    await refreshSalesHistory();
+    // Other tabs reload the sales list when it is opened.
+    if (activeTab === "sales") await refreshSalesHistory();
     if (stock || activeTab === "stock" || activeTab === "overview") {
       await refreshStock();
     }
-    if (viewingCustomer) {
-      void fetchCustomerLedger(viewingCustomer.id)
-        .then(setLedger)
-        .catch(() => {});
-    }
+    void reloadLedger();
     return customersRefreshed;
   }
 
@@ -441,17 +490,8 @@ export default function Home() {
 
   const dailyTotals: DailyTotals | undefined =
     dashboardData?.dailyTotals[businessDate];
-  const dailySales =
-    dashboardData?.salesAvailable && dashboardData.salesComplete
-      ? dailyTotals?.sales ?? 0
-      : null;
-  const dailyCollection =
-    dashboardData?.salesAvailable &&
-    dashboardData.salesComplete &&
-    dashboardData.paymentsAvailable &&
-    dashboardData.paymentsComplete
-      ? dailyTotals?.collection ?? 0
-      : null;
+  const dailySales = dashboardData ? dailyTotals?.sales ?? 0 : null;
+  const dailyCollection = dashboardData ? dailyTotals?.collection ?? 0 : null;
 
   const monthKey = businessDate.slice(0, 7);
   const monthLabel = new Intl.DateTimeFormat("en-IN", {
@@ -459,12 +499,10 @@ export default function Home() {
     year: "numeric",
   }).format(new Date(`${monthKey}-01T12:00:00`));
   const monthlySales =
-    dashboardData?.salesAvailable &&
-    dashboardData.salesComplete &&
-    !dataStale
+    dashboardData && !dataStale
       ? Object.entries(dashboardData.dailyTotals).reduce(
           (sum, [date, totals]) =>
-            date.startsWith(monthKey) ? sum + (totals.sales ?? 0) : sum,
+            date.startsWith(monthKey) ? sum + totals.sales : sum,
           0,
         )
       : null;
@@ -495,23 +533,19 @@ export default function Home() {
     }
   }
 
+  // One id per opened form; see newRequestId.
+  const requestId = useRef("");
+
   function openModal(kind: Exclude<ModalKind, null>, customer?: Customer) {
     setFormError("");
     setSuccessMessage("");
     setSelectedCustomer(customer ?? null);
     setSelectedSale(null);
     setSaleFormCustomerId("");
+    requestId.current = newRequestId();
     setModal(kind);
     if ((kind === "ledger" || kind === "customer-details") && customer) {
-      setLedgerLoading(true);
-      void fetchCustomerLedger(customer.id)
-        .then(setLedger)
-        .catch((error: unknown) => {
-          setFormError(
-            error instanceof Error ? error.message : "Unable to load transaction history.",
-          );
-        })
-        .finally(() => setLedgerLoading(false));
+      openLedgerFor(customer.id);
     }
   }
 
@@ -537,6 +571,7 @@ export default function Home() {
   function closeModal() {
     if (saving) return;
     setModal(null);
+    ledgerCustomerId.current = viewingCustomer?.id ?? null;
     setSelectedCustomer(null);
     setSelectedSale(null);
     setFormError("");
@@ -546,18 +581,7 @@ export default function Home() {
     setFormError("");
     setSuccessMessage("");
     setViewingCustomer(customer);
-    setLedger([]);
-    setLedgerLoading(true);
-    void fetchCustomerLedger(customer.id)
-      .then(setLedger)
-      .catch((error: unknown) => {
-        setFormError(
-          error instanceof Error
-            ? error.message
-            : "Unable to load transaction history.",
-        );
-      })
-      .finally(() => setLedgerLoading(false));
+    openLedgerFor(customer.id);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -570,6 +594,7 @@ export default function Home() {
 
   function closeCustomerPage() {
     setViewingCustomer(null);
+    ledgerCustomerId.current = null;
     setLedger([]);
     setLedgerLoading(false);
     setFormError("");
@@ -582,6 +607,7 @@ export default function Home() {
     const form = new FormData(event.currentTarget);
     try {
       const createdCustomer = await createCustomer({
+        id: requestId.current,
         name: String(form.get("name") ?? ""),
         phone: String(form.get("phone") ?? ""),
         address: String(form.get("address") ?? ""),
@@ -676,6 +702,7 @@ export default function Home() {
           throw new Error("Enter a valid 10-digit phone number for the new customer.");
         }
         const customer = await addCustomer({
+          id: requestId.current,
           name: String(form.get("newCustomerName") ?? ""),
           phone,
         });
@@ -684,6 +711,7 @@ export default function Home() {
       }
 
       await addDailySale({
+        id: requestId.current,
         customerId,
         saleUnit,
         quantity: Number(form.get("quantity")),
@@ -764,7 +792,14 @@ export default function Home() {
     setFormError("");
     const form = new FormData(event.currentTarget);
     try {
-      await cancelSale(selectedSale.id, String(form.get("reason") ?? ""));
+      const cashAction = form.get("cashAction");
+      await cancelSale(
+        selectedSale.id,
+        String(form.get("reason") ?? ""),
+        cashAction === "refunded" || cashAction === "keep"
+          ? cashAction
+          : undefined,
+      );
       const customersRefreshed = await refreshSaleData();
       setModal(null);
       setSelectedSale(null);
@@ -804,6 +839,7 @@ export default function Home() {
         form.get("paymentMethod") ?? "cash",
       ) as PaymentMethod;
       await recordStandalonePayment({
+        id: requestId.current,
         customerId: paymentCustomerId,
         amount: paymentAmount,
         paymentDate: paidAtValue
@@ -815,17 +851,7 @@ export default function Home() {
         notes: String(form.get("notes") ?? ""),
       });
       const customersRefreshed = await refreshCustomers();
-      let ledgerRefreshed = true;
-      if (
-        viewingCustomer?.id === paymentCustomerId ||
-        selectedCustomer?.id === paymentCustomerId
-      ) {
-        try {
-          setLedger(await fetchCustomerLedger(paymentCustomerId));
-        } catch {
-          ledgerRefreshed = false;
-        }
-      }
+      const ledgerRefreshed = await reloadLedger(paymentCustomerId);
       setModal(null);
       setSuccessMessage(
         !ledgerRefreshed
@@ -838,6 +864,87 @@ export default function Home() {
       );
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Unable to record payment.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteCustomer(customer: Customer) {
+    if (
+      saving ||
+      !window.confirm(
+        `Delete ${customer.name}? Their cancelled sales are deleted too. This cannot be undone.`,
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    setFormError("");
+    try {
+      await deleteCustomer(customer.id);
+      closeCustomerPage();
+      const refreshed = await refreshCustomers();
+      setSuccessMessage(
+        refreshed
+          ? "Customer deleted ✓"
+          : "Deleted, but the list did not reload. Tap refresh.",
+      );
+    } catch (error) {
+      setFormError(
+        error instanceof Error ? error.message : "Unable to delete the customer.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeletePayment(entry: LedgerEntry) {
+    if (
+      saving ||
+      !window.confirm(
+        `Delete the payment of ${formatMoney(entry.credit)} on ${formatDate(entry.date)}? The customer's due will go up by this amount.`,
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    setFormError("");
+    try {
+      await deletePayment(entry.id);
+      const customersRefreshed = await refreshCustomers();
+      await reloadLedger();
+      setSuccessMessage(
+        customersRefreshed
+          ? "Payment deleted ✓"
+          : "Deleted, but the list did not reload. Tap refresh.",
+      );
+    } catch (error) {
+      setFormError(
+        error instanceof Error ? error.message : "Unable to delete the payment.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteStock(entry: StockEntry) {
+    if (
+      saving ||
+      !window.confirm(
+        `Delete the stock entry of ${Number(entry.quantity)} (${STOCK_UNIT_META[entry.stock_unit].shortLabel}) added on ${formatDate(entry.added_on)}?`,
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    try {
+      await deleteStockEntry(entry.id);
+      setSuccessMessage("Stock entry deleted ✓");
+      await refreshStock();
+    } catch (error) {
+      setStockError(
+        error instanceof Error ? error.message : "Unable to delete the stock entry.",
+      );
     } finally {
       setSaving(false);
     }
@@ -857,11 +964,7 @@ export default function Home() {
         notes: String(form.get("notes") ?? ""),
       });
       const refreshed = await refreshCustomers();
-      if (viewingCustomer?.id === customerId) {
-        void fetchCustomerLedger(customerId)
-          .then(setLedger)
-          .catch(() => {});
-      }
+      void reloadLedger(customerId);
       setModal(null);
       setSelectedCustomer(null);
       setSuccessMessage(
@@ -891,6 +994,7 @@ export default function Home() {
         throw new Error("Select a valid packet size.");
       }
       await addStockEntry({
+        id: requestId.current,
         stockUnit: stockUnit as StockUnit,
         quantity: Number(form.get("quantity")),
         addedOn: String(form.get("addedOn") ?? today()),
@@ -1099,6 +1203,8 @@ export default function Home() {
               onReceivePayment={() => openModal("payment", activeCustomer)}
               onNewSale={() => openModal("sale", activeCustomer)}
               onEditCustomer={() => openModal("edit-customer", activeCustomer)}
+              onDeleteCustomer={() => void handleDeleteCustomer(activeCustomer)}
+              onDeletePayment={(entry) => void handleDeletePayment(entry)}
             />
           ) : (
             <>
@@ -1223,10 +1329,6 @@ export default function Home() {
                   sales={dashboardData?.recentSales ?? []}
                   payments={dashboardData?.recentPayments ?? []}
                   customers={customers}
-                  complete={Boolean(
-                    dashboardData?.salesComplete &&
-                      dashboardData?.paymentsComplete,
-                  )}
                   onViewAll={() => goToTab("sales")}
                 />
               </div>
@@ -1550,7 +1652,7 @@ export default function Home() {
                 <span>
                   {dataStale
                     ? `${visibleCustomers.length} customers (old data, refresh to update)`
-                    : `${visibleCustomers.length} of ${dashboardData?.totalCustomers ?? customers.length} customers`}
+                    : `${visibleCustomers.length} of ${customers.length} customers`}
                 </span>
                 {dataLoading && (
                   <LoaderCircle size={14} className="animate-spin text-[#78927d]" />
@@ -1583,6 +1685,7 @@ export default function Home() {
               loading={stockLoading}
               error={stockError}
               onAddStock={() => openModal("stock")}
+              onDeleteEntry={(entry) => void handleDeleteStock(entry)}
               onRetry={() => void refreshStock()}
             />
           )}
@@ -1611,6 +1714,22 @@ export default function Home() {
                   New sale
                 </button>
               </div>
+
+              <p className="flex flex-wrap items-center gap-x-2 text-xs text-[#7a847d]">
+                {showAllSales
+                  ? "Showing all sales."
+                  : `Showing sales and totals of the last ${RECENT_SALES_DAYS} days.`}
+                <button
+                  type="button"
+                  className="font-semibold text-[#285d42] underline underline-offset-4 disabled:opacity-50"
+                  disabled={salesHistoryLoading}
+                  onClick={() => setShowAllSales((current) => !current)}
+                >
+                  {showAllSales
+                    ? `Last ${RECENT_SALES_DAYS} days only`
+                    : "Show all sales"}
+                </button>
+              </p>
 
               <SalesManagement
                 sales={salesHistory}
@@ -1877,6 +1996,27 @@ export default function Home() {
                   </div>
                 </div>
               </div>
+              {Number(selectedSale.amount_paid) +
+                Number(selectedSale.overpaid_amount) >
+                0 && (
+                <fieldset className="rounded-xl border border-[#e4e8e1] p-4">
+                  <legend className="px-1 text-sm font-medium text-[#48574c]">
+                    {formatMoney(
+                      Number(selectedSale.amount_paid) +
+                        Number(selectedSale.overpaid_amount),
+                    )}{" "}
+                    was received on this sale. Where is it now?
+                  </legend>
+                  <label className="flex min-h-11 items-center gap-3 text-sm text-[#2f3f33]">
+                    <input type="radio" name="cashAction" value="refunded" required />
+                    Returned to the customer
+                  </label>
+                  <label className="flex min-h-11 items-center gap-3 text-sm text-[#2f3f33]">
+                    <input type="radio" name="cashAction" value="keep" required />
+                    Still with us (use it for their due or as advance)
+                  </label>
+                </fieldset>
+              )}
               <Field label="Cancellation reason (optional)">
                 <textarea
                   className={`${inputClass} min-h-20 resize-y`}
@@ -1941,6 +2081,7 @@ export default function Home() {
               initialKind={ledgerInitialKind}
               onReceivePayment={() => openModal("payment", selectedCustomer)}
               onReminder={() => openModal("reminder", selectedCustomer)}
+              onDeletePayment={(entry) => void handleDeletePayment(entry)}
             />
           )}
 
@@ -2321,12 +2462,14 @@ function StockPage({
   loading,
   error,
   onAddStock,
+  onDeleteEntry,
   onRetry,
 }: {
   data: StockOverview | null;
   loading: boolean;
   error: string;
   onAddStock: () => void;
+  onDeleteEntry: (entry: StockEntry) => void;
   onRetry: () => void;
 }) {
   if (!data && loading) {
@@ -2623,6 +2766,10 @@ function StockPage({
                     <p className="mt-0.5 text-xs text-[#59685d]">
                       {formatStockQty(soldSince, meta.isBulk)} {meta.unitLabel} sold since
                     </p>
+                    <DeleteButton
+                      label="Delete stock entry"
+                      onClick={() => onDeleteEntry(entry)}
+                    />
                   </div>
                 </li>
               );
@@ -2672,6 +2819,10 @@ function StockPage({
                           hour: "2-digit",
                           minute: "2-digit",
                         }).format(new Date(entry.created_at))}
+                        <DeleteButton
+                          label="Delete stock entry"
+                          onClick={() => onDeleteEntry(entry)}
+                        />
                       </td>
                     </tr>
                   );
@@ -2767,6 +2918,8 @@ function CustomerProfilePage({
   onReceivePayment,
   onNewSale,
   onEditCustomer,
+  onDeleteCustomer,
+  onDeletePayment,
 }: {
   customer: Customer;
   entries: LedgerEntry[];
@@ -2776,6 +2929,8 @@ function CustomerProfilePage({
   onReceivePayment: () => void;
   onNewSale: () => void;
   onEditCustomer: () => void;
+  onDeleteCustomer: () => void;
+  onDeletePayment: (entry: LedgerEntry) => void;
 }) {
   const hasDue =
     customer.pending_balance !== null && customer.pending_balance > 0;
@@ -2846,6 +3001,9 @@ function CustomerProfilePage({
           </div>
           <IconAction label="Edit customer" onClick={onEditCustomer}>
             <Edit size={17} />
+          </IconAction>
+          <IconAction label="Delete customer" tone="danger" onClick={onDeleteCustomer}>
+            <Trash2 size={17} />
           </IconAction>
         </div>
 
@@ -3071,6 +3229,12 @@ function CustomerProfilePage({
                             {ledgerAdvanceNote(entry)}
                           </span>
                         )}
+                        {entry.kind === "payment" && (
+                          <DeleteButton
+                            label="Delete payment"
+                            onClick={() => onDeletePayment(entry)}
+                          />
+                        )}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right text-[#4d5c50]">
                         {entry.debit ? formatMoney(entry.debit) : "—"}
@@ -3193,6 +3357,12 @@ function CustomerProfilePage({
                           {isSale && ledgerAdvanceNote(entry) && (
                             <span className="block text-sky-700">{ledgerAdvanceNote(entry)}</span>
                           )}
+                          {entry.kind === "payment" && (
+                            <DeleteButton
+                              label="Delete payment"
+                              onClick={() => onDeletePayment(entry)}
+                            />
+                          )}
                         </span>
                         <span
                           className={`shrink-0 font-semibold ${
@@ -3270,6 +3440,26 @@ function getWhatsAppUrl(customer: Customer) {
   if (!phone || (customer.pending_balance ?? 0) <= 0) return null;
   const message = `Hello ${customer.name}, your pending balance for Karumbu Sakkarai is ${formatOptionalMoney(customer.pending_balance)}. Please let us know when convenient. Thank you.`;
   return `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
+}
+
+function DeleteButton({
+  label,
+  onClick,
+}: {
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      onClick={onClick}
+      className="ml-2 inline-flex min-h-9 items-center gap-1 text-xs font-semibold text-[#b25543]"
+    >
+      <Trash2 size={13} />
+      Delete
+    </button>
+  );
 }
 
 function IconAction({
@@ -3681,13 +3871,11 @@ function DashboardTransactions({
   sales,
   payments,
   customers,
-  complete,
   onViewAll,
 }: {
   sales: CustomerSummaryResult["recentSales"];
   payments: CustomerSummaryResult["recentPayments"];
   customers: Customer[];
-  complete: boolean;
   onViewAll: () => void;
 }) {
   const customerNames = new Map(
@@ -3748,12 +3936,6 @@ function DashboardTransactions({
           <ArrowUpRight size={13} />
         </button>
       </div>
-
-      {!complete && (
-        <p className="border-b border-amber-100 bg-amber-50 px-5 py-2 text-xs leading-5 text-amber-800">
-          Some data could not load. This list may be incomplete.
-        </p>
-      )}
 
       {rows.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-5 py-10 text-center">
@@ -3867,7 +4049,8 @@ function paymentMethodLabel(method: PaymentMethod) {
  * amount left unpaid at the moment of the sale; later payments reduce the
  * customer's total due but never touch that column. Payments clear the oldest
  * bills first, so the customer's current due is assigned to their newest
- * unpaid bills, each capped at what was unpaid on that bill.
+ * unpaid bills, each capped at what cash did not cover on that bill (advance
+ * used on it can disappear later, when its payment or sale is removed).
  */
 function currentSaleDues(
   sales: SaleRecord[],
@@ -3893,7 +4076,8 @@ function currentSaleDues(
       continue;
     }
     const left = remaining.get(sale.customer_id) ?? customerDue;
-    const due = Math.round(Math.min(unpaidAtSale, Math.max(0, left)) * 100) / 100;
+    const notPaidInCash = Number(sale.total_amount) - Number(sale.amount_paid);
+    const due = Math.round(Math.min(notPaidInCash, Math.max(0, left)) * 100) / 100;
     remaining.set(sale.customer_id, left - due);
     result.set(sale.id, due);
   }
@@ -5049,8 +5233,7 @@ function SaleForm({
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "upi">(
     sale?.payment_method ?? "cash",
   );
-  const gross =
-    Math.round(Number(quantity || 0) * Number(price || 0) * 100) / 100;
+  const gross = billAmount(Number(quantity || 0), Number(price || 0));
   const discountValue = Math.max(0, Number(discount || 0));
   const total = Math.max(0, Math.round((gross - discountValue) * 100) / 100);
   const isNewCustomer = !isEditing && customerId === NEW_CUSTOMER_ID;
@@ -6455,6 +6638,7 @@ function LedgerView({
   initialKind,
   onReceivePayment,
   onReminder,
+  onDeletePayment,
 }: {
   customer: Customer;
   entries: LedgerEntry[];
@@ -6463,6 +6647,7 @@ function LedgerView({
   initialKind: "all" | "sale" | "payment" | "opening";
   onReceivePayment: () => void;
   onReminder: () => void;
+  onDeletePayment: (entry: LedgerEntry) => void;
 }) {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -6668,7 +6853,8 @@ function LedgerView({
           aria-label="Print"
           title="Print"
           onClick={printLedger}
-          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95"
+          disabled={loading || filteredEntries.length === 0}
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#e2e6df] bg-white text-[#55645a] transition active:scale-95 disabled:opacity-40"
         >
           <Printer size={18} />
         </button>
@@ -6868,6 +7054,12 @@ function LedgerView({
                         )}
                         {isSale && ledgerAdvanceNote(entry) && (
                           <span className="block text-sky-700">{ledgerAdvanceNote(entry)}</span>
+                        )}
+                        {entry.kind === "payment" && (
+                          <DeleteButton
+                            label="Delete payment"
+                            onClick={() => onDeletePayment(entry)}
+                          />
                         )}
                       </span>
                       <span

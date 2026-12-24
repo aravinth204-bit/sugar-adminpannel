@@ -14,8 +14,8 @@ export type Customer = Database["public"]["Tables"]["customers"]["Row"] & {
 };
 
 export type DailyTotals = {
-  sales: number | null;
-  collection: number | null;
+  sales: number;
+  collection: number;
 };
 
 export type RecentSale = {
@@ -55,24 +55,14 @@ export type RecentPayment = {
 
 export type CustomerSummaryResult = {
   customers: Customer[];
-  totalCustomers: number | null;
-  totalBilled: number | null;
-  totalPaid: number | null;
-  outstanding: number | null;
-  totalAdvance: number | null;
-  openingBalanceTotal: number | null;
-  dueCustomerCount: number | null;
-  collectedToday: number | null;
-  collectedThisMonth: number | null;
+  outstanding: number;
+  totalAdvance: number;
+  dueCustomerCount: number;
+  collectedToday: number;
+  collectedThisMonth: number;
   dailyTotals: Record<string, DailyTotals>;
   recentSales: RecentSale[];
   recentPayments: RecentPayment[];
-  salesAvailable: boolean;
-  salesComplete: boolean;
-  paymentsAvailable: boolean;
-  paymentsComplete: boolean;
-  customersComplete: boolean;
-  warning: string | null;
 };
 
 export type LedgerEntry =
@@ -165,62 +155,10 @@ export type StockOverview = {
   warning: string | null;
 };
 
-type StockSaleRow = {
-  sale_unit: StockUnit;
-  sale_quantity: number;
-  sale_date: string;
-  status: "completed" | "cancelled";
-  created_at: string;
-};
-
 export type DashboardStats = {
   todaysSale: number;
   todaysCashCollected: number;
 };
-
-type SalesSummaryRow = Pick<
-  Database["public"]["Tables"]["sales"]["Row"],
-  | "id"
-  | "customer_id"
-  | "sale_date"
-  | "total_amount"
-  | "amount_paid"
-  | "overpaid_amount"
-  | "credit_applied"
-  | "balance"
-  | "sale_unit"
-  | "sale_quantity"
-  | "rate_per_unit"
-  | "notes"
-  | "discount_amount"
-  | "payment_method"
-  | "status"
-  | "cancelled_at"
-  | "cancel_reason"
-  | "created_at"
->;
-type PaymentSummaryRow = Pick<
-  Database["public"]["Tables"]["payments"]["Row"],
-  | "customer_id"
-  | "payment_date"
-  | "amount"
-  | "id"
-  | "notes"
-  | "payment_method"
-  | "reference"
-  | "paid_at"
-  | "created_at"
->;
-
-type OpeningBalanceRow = Pick<
-  Database["public"]["Tables"]["customer_opening_balances"]["Row"],
-  "customer_id" | "amount" | "effective_date" | "notes" | "created_at"
->;
-
-type LegacyPaymentSummaryRow = Pick<
-  Database["public"]["Tables"]["payments"]["Row"],
-  "customer_id" | "payment_date" | "amount" | "id" | "notes" | "created_at"
->;
 
 type LegacyLedgerPaymentRow = Pick<
   Database["public"]["Tables"]["payments"]["Row"],
@@ -233,6 +171,8 @@ type LegacyLedgerPaymentRow = Pick<
 
 const QUERY_PAGE_SIZE = 500;
 const MAX_DASHBOARD_ROWS = 10_000;
+const SALE_COLUMNS =
+  "id, customer_id, sale_date, total_amount, amount_paid, overpaid_amount, credit_applied, balance, sale_unit, sale_quantity, rate_per_unit, notes, discount_amount, payment_method, status, cancelled_at, cancel_reason, created_at";
 
 type QueryError = {
   code?: string;
@@ -260,13 +200,14 @@ async function fetchAllPages<T>(
     error: QueryError | null;
     count: number | null;
   }>,
+  maxRows = MAX_DASHBOARD_ROWS,
 ): Promise<PagedRows<T>> {
   const rows: T[] = [];
   let expectedCount: number | null = null;
   let from = 0;
 
-  while (rows.length < MAX_DASHBOARD_ROWS) {
-    const pageSize = Math.min(QUERY_PAGE_SIZE, MAX_DASHBOARD_ROWS - rows.length);
+  while (rows.length < maxRows) {
+    const pageSize = Math.min(QUERY_PAGE_SIZE, maxRows - rows.length);
     const { data, error, count } = await fetchPage(
       from,
       from + pageSize - 1,
@@ -323,8 +264,50 @@ export function getSupabaseClient(): SupabaseClient<Database> {
   return client;
 }
 
-function requireData<T>(data: T | null, error: { message: string } | null): T {
-  if (error) throw new Error(error.message);
+function toError(error: QueryError): Error {
+  // PGRST202: the database does not have this function yet.
+  return new Error(
+    error.code === "PGRST202"
+      ? "The database is not up to date. Apply the latest file in supabase/migrations/ to your Supabase project, then refresh."
+      : error.message,
+  );
+}
+
+/**
+ * Id for one opened form. Saving that form again after a lost reply sends the
+ * same id, so nothing is stored twice. (crypto.randomUUID is missing on plain
+ * http:// addresses such as a phone opening the app over the local network.)
+ */
+export function newRequestId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+/** requireData for saves that carry a request id and are safe to repeat. */
+function requireSaved<T>(data: T | null, error: QueryError | null): T {
+  if (error && /failed to fetch|network ?error|load failed|connection was lost/i.test(error.message)) {
+    throw new Error(
+      "No reply from the server. Check the internet and tap Save again here. It will not be saved twice.",
+    );
+  }
+  return requireData(data, error);
+}
+
+/**
+ * Bill amount before discount, rounded exactly like the database. Whole grams
+ * and paise avoid decimal errors (0.35 * 42.5 is 14.874999… in JavaScript).
+ */
+export function billAmount(quantity: number, ratePerUnit: number): number {
+  const grams = Math.round(quantity * 1000);
+  const paise = Math.round(ratePerUnit * 100);
+  return Math.round((grams * paise) / 1000) / 100;
+}
+
+function requireData<T>(data: T | null, error: QueryError | null): T {
+  if (error) throw toError(error);
   if (data === null) throw new Error("Supabase returned no data.");
   return data;
 }
@@ -338,381 +321,55 @@ export function getBusinessDate(date = new Date()): string {
   return localDate.toISOString().slice(0, 10);
 }
 
+const RECENT_ROWS = 25;
+
+function sumMoney(values: number[]): number {
+  return Math.round(values.reduce((sum, value) => sum + value, 0) * 100) / 100;
+}
+
 export async function fetchCustomersWithTotals(): Promise<CustomerSummaryResult> {
   const supabase = getSupabaseClient();
-  const customersResult = await fetchAllPages<
-    Database["public"]["Tables"]["customers"]["Row"]
-  >(async (from, to) =>
-    await supabase
-      .from("customers")
-      .select("id, name, phone, address, created_at", {
-        count: from === 0 ? "exact" : undefined,
-      })
-      .order("name")
-      .order("id")
-      .range(from, to),
-  );
-
-  const [salesResult, paymentsResult, openingResult] = await Promise.all([
-    fetchAllPages<SalesSummaryRow>(async (from, to) =>
-      await supabase
-        .from("sales")
-        .select(
-          "id, customer_id, sale_date, total_amount, amount_paid, overpaid_amount, credit_applied, balance, sale_unit, sale_quantity, rate_per_unit, notes, discount_amount, payment_method, status, cancelled_at, cancel_reason, created_at",
-          { count: from === 0 ? "exact" : undefined },
-        )
-        .order("sale_date", { ascending: false })
-        .order("id", { ascending: false })
-        .range(from, to),
-    ).catch((error: unknown) => handleMissingTable<SalesSummaryRow>(error)),
-    fetchAllPages<PaymentSummaryRow>(async (from, to) =>
-      await supabase
-        .from("payments")
-        .select(
-          "customer_id, payment_date, amount, id, notes, payment_method, reference, paid_at, created_at",
-          { count: from === 0 ? "exact" : undefined },
-        )
-        .order("payment_date", { ascending: false })
-        .order("id", { ascending: false })
-        .range(from, to),
-    ).catch(async (error: unknown) => {
-      if (isMissingColumnError(error)) {
-        const legacy = await fetchAllPages<LegacyPaymentSummaryRow>(
-          async (from, to) =>
-            await supabase
-              .from("payments")
-              .select("customer_id, payment_date, amount, id, notes, created_at", {
-                count: from === 0 ? "exact" : undefined,
-              })
-              .order("payment_date", { ascending: false })
-              .order("id", { ascending: false })
-              .range(from, to),
-        );
-        return {
-          rows: legacy.rows.map(
-            (payment): PaymentSummaryRow => ({
-              ...payment,
-              payment_method: "cash",
-              reference: null,
-              paid_at: payment.created_at,
-            }),
-          ),
-          complete: legacy.complete,
-        };
-      }
-      return handleMissingTable<PaymentSummaryRow>(error);
-    }),
-    fetchAllPages<OpeningBalanceRow>(async (from, to) =>
-      await supabase
-        .from("customer_opening_balances")
-        .select("customer_id, amount, effective_date, notes, created_at", {
-          count: from === 0 ? "exact" : undefined,
-        })
-        .order("customer_id")
-        .range(from, to),
-    ).catch((error: unknown) =>
-      handleMissingTable<OpeningBalanceRow>(error),
-    ),
+  const [summaryResult, salesResult, paymentsResult] = await Promise.all([
+    supabase.rpc("fetch_dashboard_summary"),
+    supabase
+      .from("sales")
+      .select(SALE_COLUMNS)
+      .order("sale_date", { ascending: false })
+      .order("created_at", { ascending: false })
+      .limit(RECENT_ROWS),
+    supabase
+      .from("payments")
+      .select(
+        "id, customer_id, payment_date, amount, notes, payment_method, reference, paid_at, created_at",
+      )
+      .order("payment_date", { ascending: false })
+      .order("created_at", { ascending: false })
+      .limit(RECENT_ROWS),
   ]);
-
-  const salesAvailable = salesResult !== null;
-  const paymentsAvailable = paymentsResult !== null;
-  const openingAvailable = openingResult !== null;
-  const salesComplete = salesResult?.complete ?? false;
-  const paymentsComplete = paymentsResult?.complete ?? false;
-  const openingComplete = openingResult?.complete ?? false;
-  const customersComplete = customersResult.complete;
-  const sales = salesResult?.rows ?? [];
-  const payments = paymentsResult?.rows ?? [];
-  const openings = openingResult?.rows ?? [];
-  const canUseSales = salesAvailable && salesComplete;
-  const canUsePayments = paymentsAvailable && paymentsComplete;
-  const canCalculateCollected = canUseSales && canUsePayments;
-  const totalsByCustomer = new Map<
-    string,
-    { billedCents: number; paidCents: number }
-  >();
-  const openingByCustomer = new Map<string, number>();
-  const advanceAdjustedByCustomer = new Map<string, number>();
-  const lastPaymentByCustomer = new Map<string, string>();
-  const dailyTotalsCents = new Map<
-    string,
-    { salesCents: number; collectionCents: number }
-  >();
+  const { customers, daily_totals: dailyTotals } = requireData(
+    summaryResult.data,
+    summaryResult.error,
+  );
+  // "Today" is the shop's local date, which the database does not know.
   const businessDate = getBusinessDate();
   const businessMonth = businessDate.slice(0, 7);
-  let todayCollectionCents = 0;
-  let monthCollectionCents = 0;
-
-  for (const opening of openings) {
-    openingByCustomer.set(
-      opening.customer_id,
-      toCents(Number(opening.amount)),
-    );
-    if (!totalsByCustomer.has(opening.customer_id)) {
-      totalsByCustomer.set(opening.customer_id, {
-        billedCents: 0,
-        paidCents: 0,
-      });
-    }
-  }
-
-  if (canUseSales) {
-    for (const sale of sales) {
-      if (sale.status !== "completed") continue;
-      const billedCents = toCents(Number(sale.total_amount));
-      const salePaidCents = toCents(
-        Number(sale.amount_paid) + Number(sale.overpaid_amount),
-      );
-      const totals = totalsByCustomer.get(sale.customer_id) ?? {
-        billedCents: 0,
-        paidCents: 0,
-      };
-      totals.billedCents += billedCents;
-      totals.paidCents += salePaidCents;
-      totalsByCustomer.set(sale.customer_id, totals);
-      advanceAdjustedByCustomer.set(
-        sale.customer_id,
-        (advanceAdjustedByCustomer.get(sale.customer_id) ?? 0) +
-          toCents(Number(sale.credit_applied)),
-      );
-      if (salePaidCents > 0) {
-        const previousSalePaymentDate = lastPaymentByCustomer.get(
-          sale.customer_id,
-        );
-        if (!previousSalePaymentDate || sale.sale_date > previousSalePaymentDate) {
-          lastPaymentByCustomer.set(sale.customer_id, sale.sale_date);
-        }
-      }
-      if (sale.sale_date === businessDate) {
-        todayCollectionCents += salePaidCents;
-      }
-      if (sale.sale_date.startsWith(businessMonth)) {
-        monthCollectionCents += salePaidCents;
-      }
-
-      const daily = dailyTotalsCents.get(sale.sale_date) ?? {
-        salesCents: 0,
-        collectionCents: 0,
-      };
-      daily.salesCents += billedCents;
-      daily.collectionCents += salePaidCents;
-      dailyTotalsCents.set(sale.sale_date, daily);
-    }
-  }
-  if (canCalculateCollected) {
-    for (const payment of payments) {
-      const paidCents = toCents(Number(payment.amount));
-      const totals = totalsByCustomer.get(payment.customer_id) ?? {
-        billedCents: 0,
-        paidCents: 0,
-      };
-      totals.paidCents += paidCents;
-      totalsByCustomer.set(payment.customer_id, totals);
-      const previousPaymentDate = lastPaymentByCustomer.get(payment.customer_id);
-      if (!previousPaymentDate || payment.payment_date > previousPaymentDate) {
-        lastPaymentByCustomer.set(payment.customer_id, payment.payment_date);
-      }
-      if (payment.payment_date === businessDate) {
-        todayCollectionCents += paidCents;
-      }
-      if (payment.payment_date.startsWith(businessMonth)) {
-        monthCollectionCents += paidCents;
-      }
-
-      const daily = dailyTotalsCents.get(payment.payment_date) ?? {
-        salesCents: 0,
-        collectionCents: 0,
-      };
-      daily.collectionCents += paidCents;
-      dailyTotalsCents.set(payment.payment_date, daily);
-    }
-  }
-
-  const completedSales = sales.filter((sale) => sale.status === "completed");
-  const allTimeBilledCents = canUseSales
-    ? completedSales.reduce(
-        (sum, sale) => sum + toCents(Number(sale.total_amount)),
-        0,
-      )
-    : null;
-  const allTimePaidCents = canCalculateCollected
-    ? completedSales.reduce(
-        (sum, sale) =>
-          sum +
-          toCents(Number(sale.amount_paid) + Number(sale.overpaid_amount)),
-        0,
-      ) +
-      payments.reduce((sum, payment) => sum + toCents(Number(payment.amount)), 0)
-    : null;
-  const openingTotalCents = openings.reduce(
-    (sum, opening) => sum + toCents(Number(opening.amount)),
-    0,
-  );
-  const outstandingCents = canCalculateCollected
-    ? Array.from(totalsByCustomer.entries()).reduce(
-        (sum, [customerId, totals]) =>
-          sum +
-          Math.max(
-            0,
-            totals.billedCents +
-              (openingByCustomer.get(customerId) ?? 0) -
-              totals.paidCents,
-          ),
-        0,
-      )
-    : null;
-  const advanceCents = canCalculateCollected
-    ? Array.from(totalsByCustomer.entries()).reduce(
-        (sum, [customerId, totals]) =>
-          sum +
-          Math.max(
-            0,
-            totals.paidCents -
-              totals.billedCents -
-              (openingByCustomer.get(customerId) ?? 0),
-          ),
-        0,
-      )
-    : null;
-  const warnings: string[] = [];
-  if (!salesAvailable) warnings.push("Sales data is unavailable (public.sales).");
-  else if (!salesComplete) {
-    warnings.push(
-      `Sales exceed the ${MAX_DASHBOARD_ROWS.toLocaleString("en-IN")} row dashboard safety limit; financial totals and trends are withheld.`,
-    );
-  }
-  if (!paymentsAvailable) {
-    warnings.push("Payment data is unavailable (public.payments).");
-  } else if (!paymentsComplete) {
-    warnings.push(
-      `Payments exceed the ${MAX_DASHBOARD_ROWS.toLocaleString("en-IN")} row dashboard safety limit; collection and due totals are withheld.`,
-    );
-  }
-  if (!openingAvailable) {
-    warnings.push(
-      "Opening balances are unavailable. Apply the latest Supabase migration so previous dues are included in customer balances.",
-    );
-  } else if (!openingComplete) {
-    warnings.push(
-      `Opening balances exceed the ${MAX_DASHBOARD_ROWS.toLocaleString("en-IN")} row dashboard safety limit; previous dues may be incomplete.`,
-    );
-  }
-  if (!customersComplete) {
-    warnings.push(
-      `Customer records exceed the ${MAX_DASHBOARD_ROWS.toLocaleString("en-IN")} row dashboard safety limit; the list and customer count may be incomplete.`,
-    );
-  }
-
-  const canUseOpening = openingAvailable && openingComplete;
-  const customers = customersResult.rows.map((customer) => {
-    const totals = totalsByCustomer.get(customer.id) ?? {
-      billedCents: 0,
-      paidCents: 0,
-    };
-    const openingCents = canUseOpening
-      ? (openingByCustomer.get(customer.id) ?? 0)
-      : 0;
-    const totalBilled = canUseSales ? fromCents(totals.billedCents) : null;
-    const totalPaid = canCalculateCollected
-      ? fromCents(totals.paidCents)
-      : null;
-    return {
-      ...customer,
-      total_billed: totalBilled,
-      total_paid: totalPaid,
-      pending_balance:
-        totalBilled !== null && totalPaid !== null
-          ? fromCents(
-              Math.max(0, totals.billedCents + openingCents - totals.paidCents),
-            )
-          : null,
-      advance_balance:
-        totalBilled !== null && totalPaid !== null
-          ? fromCents(
-              Math.max(0, totals.paidCents - totals.billedCents - openingCents),
-            )
-          : null,
-      opening_balance: canUseOpening ? fromCents(openingCents) : null,
-      advance_adjustments: canUseSales
-        ? fromCents(advanceAdjustedByCustomer.get(customer.id) ?? 0)
-        : null,
-      last_payment_date: canCalculateCollected
-        ? (lastPaymentByCustomer.get(customer.id) ?? null)
-        : null,
-    };
-  });
-  const dueCustomerCount = canCalculateCollected
-    ? customers.filter(
-        (customer) =>
-          customer.pending_balance !== null && customer.pending_balance > 0,
-      ).length
-    : null;
-
-  const dailyTotals: Record<string, DailyTotals> = {};
-  if (canUseSales) {
-    for (const [date, totals] of dailyTotalsCents) {
-      dailyTotals[date] = {
-        sales: fromCents(totals.salesCents),
-        collection: canCalculateCollected
-          ? fromCents(totals.collectionCents)
-          : null,
-      };
-    }
-  }
-  if (canCalculateCollected) {
-    for (const [date, totals] of dailyTotalsCents) {
-      dailyTotals[date] = {
-        sales: fromCents(totals.salesCents),
-        collection: fromCents(totals.collectionCents),
-      };
-    }
-    for (const payment of payments) {
-      if (!dailyTotals[payment.payment_date]) {
-        dailyTotals[payment.payment_date] = {
-          sales: 0,
-          collection: fromCents(
-            dailyTotalsCents.get(payment.payment_date)?.collectionCents ?? 0,
-          ),
-        };
-      }
-    }
-  }
 
   return {
     customers,
-    totalCustomers: customersComplete ? customers.length : null,
-    totalBilled:
-      allTimeBilledCents === null ? null : fromCents(allTimeBilledCents),
-    totalPaid: allTimePaidCents === null ? null : fromCents(allTimePaidCents),
-    outstanding:
-      outstandingCents === null ? null : fromCents(outstandingCents),
-    totalAdvance: advanceCents === null ? null : fromCents(advanceCents),
-    openingBalanceTotal: canUseOpening ? fromCents(openingTotalCents) : null,
-    dueCustomerCount,
-    collectedToday: canCalculateCollected
-      ? fromCents(todayCollectionCents)
-      : null,
-    collectedThisMonth: canCalculateCollected
-      ? fromCents(monthCollectionCents)
-      : null,
+    outstanding: sumMoney(customers.map((customer) => customer.pending_balance)),
+    totalAdvance: sumMoney(customers.map((customer) => customer.advance_balance)),
+    dueCustomerCount: customers.filter((customer) => customer.pending_balance > 0)
+      .length,
+    collectedToday: dailyTotals[businessDate]?.collection ?? 0,
+    collectedThisMonth: sumMoney(
+      Object.entries(dailyTotals)
+        .filter(([date]) => date.startsWith(businessMonth))
+        .map(([, totals]) => totals.collection),
+    ),
     dailyTotals,
-    recentSales: canUseSales ? sales.slice(0, 25) : [],
-    recentPayments: canCalculateCollected ? payments.slice(0, 25) : [],
-    salesAvailable,
-    salesComplete,
-    paymentsAvailable,
-    paymentsComplete,
-    customersComplete,
-    warning: warnings.length ? warnings.join(" ") : null,
+    recentSales: requireData(salesResult.data, salesResult.error),
+    recentPayments: requireData(paymentsResult.data, paymentsResult.error),
   };
-}
-
-function isMissingColumnError(error: unknown): boolean {
-  return (
-    error instanceof SupabaseQueryError &&
-    (error.code === "42703" || error.code === "PGRST204")
-  );
 }
 
 async function handleMissingTable<T>(
@@ -727,15 +384,8 @@ async function handleMissingTable<T>(
   throw error;
 }
 
-function toCents(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100);
-}
-
-function fromCents(value: number): number {
-  return value / 100;
-}
-
 export async function addCustomer(input: {
+  id: string;
   name: string;
   phone?: string;
   address?: string;
@@ -743,17 +393,39 @@ export async function addCustomer(input: {
   const name = input.name.trim();
   if (!name) throw new Error("Customer name is required.");
 
+  const row = {
+    id: input.id,
+    name,
+    phone: input.phone?.trim() || null,
+    address: input.address?.trim() || null,
+  };
   const { data, error } = await getSupabaseClient()
     .from("customers")
-    .insert({
-      name,
-      phone: input.phone?.trim() || null,
-      address: input.address?.trim() || null,
-    })
+    .insert(row)
     .select("id, name, phone, address, created_at")
     .single();
 
-  return requireData(data, error);
+  if (error?.code === "23505") {
+    // Same id: an earlier try was saved. Same phone only: a real duplicate.
+    const { data: saved } = await getSupabaseClient()
+      .from("customers")
+      .select("id, name, phone, address, created_at")
+      .eq("id", input.id)
+      .maybeSingle();
+    if (saved) {
+      if (
+        saved.name === row.name &&
+        saved.phone === row.phone &&
+        saved.address === row.address
+      ) {
+        return saved;
+      }
+      throw new Error(
+        `${saved.name} was already saved. Close this form, refresh, and choose or edit that customer.`,
+      );
+    }
+  }
+  return requireSaved(data, error);
 }
 
 export async function updateCustomer(input: {
@@ -781,6 +453,7 @@ export async function updateCustomer(input: {
 }
 
 export async function addDailySale(input: {
+  id: string;
   customerId: string;
   saleUnit: "500g" | "1kg" | "bulk";
   quantity: number;
@@ -815,12 +488,13 @@ export async function addDailySale(input: {
   ) {
     throw new Error("Amount paid cannot be negative.");
   }
-  const gross = Math.round(input.quantity * input.ratePerUnit * 100) / 100;
+  const gross = billAmount(input.quantity, input.ratePerUnit);
   const discount = Math.round((input.discount ?? 0) * 100) / 100;
   if (!Number.isFinite(discount) || discount < 0 || discount > gross) {
     throw new Error("Discount must be between zero and the bill total.");
   }
-  const { data, error } = await getSupabaseClient().rpc("add_sale", {
+  const { data, error } = await getSupabaseClient().rpc("add_sale_once", {
+    p_id: input.id,
     p_customer_id: input.customerId,
     p_sale_unit: input.saleUnit,
     p_quantity: input.quantity,
@@ -831,7 +505,7 @@ export async function addDailySale(input: {
     p_discount: discount,
     p_payment_method: input.paymentMethod ?? "cash",
   });
-  const result = requireData(data, error);
+  const result = requireSaved(data, error);
   const sale = result[0];
   if (!sale) throw new Error("Sale was not created.");
   return sale;
@@ -866,7 +540,7 @@ export async function updateSale(input: {
   if (!Number.isFinite(input.ratePerUnit) || input.ratePerUnit < 0.01) {
     throw new Error("Rate per unit must be at least 0.01.");
   }
-  const gross = Math.round(input.quantity * input.ratePerUnit * 100) / 100;
+  const gross = billAmount(input.quantity, input.ratePerUnit);
   const discount = Math.round((input.discount ?? 0) * 100) / 100;
   if (!Number.isFinite(discount) || discount < 0 || discount > gross) {
     throw new Error("Discount must be between zero and the bill total.");
@@ -895,29 +569,61 @@ export async function updateSale(input: {
 export async function cancelSale(
   saleId: string,
   reason?: string,
+  cashAction?: "refunded" | "keep",
 ): Promise<void> {
   if (!saleId) throw new Error("Sale ID is required.");
   const { error } = await getSupabaseClient().rpc("cancel_sale", {
     p_sale_id: saleId,
     p_reason: reason?.trim() || null,
+    p_cash_action: cashAction ?? null,
   });
-  if (error) throw new Error(error.message);
+  if (error) throw toError(error);
 }
 
-export async function fetchSalesHistory(): Promise<SaleRecord[]> {
+export async function deleteCustomer(customerId: string): Promise<void> {
+  const { error } = await getSupabaseClient().rpc("delete_customer", {
+    p_customer_id: customerId,
+  });
+  if (error) throw toError(error);
+}
+
+export async function deletePayment(paymentId: string): Promise<void> {
+  const { error } = await getSupabaseClient().rpc("delete_payment", {
+    p_payment_id: paymentId,
+  });
+  if (error) throw toError(error);
+}
+
+export async function deleteStockEntry(entryId: string): Promise<void> {
+  // .select().single() turns "nothing was deleted" into an error.
+  const { error } = await getSupabaseClient()
+    .from("stock_entries")
+    .delete()
+    .eq("id", entryId)
+    .select("id")
+    .single();
+  if (error) throw toError(error);
+}
+
+/** Sales from `since` (YYYY-MM-DD) onwards, or every sale when it is null. */
+export async function fetchSalesHistory(
+  since: string | null,
+): Promise<SaleRecord[]> {
   const supabase = getSupabaseClient();
-  const result = await fetchAllPages<SaleRecord>(async (from, to) =>
-    await supabase
+  const result = await fetchAllPages<SaleRecord>(async (from, to) => {
+    let query = supabase
       .from("sales")
-      .select(
-        "id, customer_id, sale_date, total_amount, amount_paid, overpaid_amount, credit_applied, balance, sale_unit, sale_quantity, rate_per_unit, notes, discount_amount, payment_method, status, cancelled_at, cancel_reason, created_at",
-        { count: from === 0 ? "exact" : undefined },
-      )
+      .select(SALE_COLUMNS, { count: from === 0 ? "exact" : undefined });
+    if (since) query = query.gte("sale_date", since);
+    return await query
       .order("sale_date", { ascending: false })
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
-      .range(from, to),
-  );
+      .range(from, to);
+  }, Infinity);
+  if (!result.complete) {
+    throw new Error("Some sales did not load. Tap refresh to try again.");
+  }
   return result.rows;
 }
 
@@ -937,6 +643,7 @@ export async function fetchDashboardStats(
 }
 
 export async function recordStandalonePayment(input: {
+  id: string;
   customerId: string;
   amount: number;
   paymentDate?: string;
@@ -959,6 +666,7 @@ export async function recordStandalonePayment(input: {
   const { data, error } = await getSupabaseClient().rpc(
     "record_customer_payment",
     {
+      p_id: input.id,
       p_customer_id: input.customerId,
       p_amount: Math.round(input.amount * 100) / 100,
       p_payment_date:
@@ -969,7 +677,7 @@ export async function recordStandalonePayment(input: {
       p_paid_at: input.paidAt || new Date().toISOString(),
     },
   );
-  return requireData(data, error);
+  return requireSaved(data, error);
 }
 
 export async function setOpeningBalance(input: {
@@ -1165,16 +873,7 @@ export async function fetchStockOverview(): Promise<StockOverview> {
         .order("id", { ascending: false })
         .range(from, to),
     ).catch((error: unknown) => handleMissingTable<StockEntry>(error)),
-    fetchAllPages<StockSaleRow>(async (from, to) =>
-      await supabase
-        .from("sales")
-        .select("sale_unit, sale_quantity, sale_date, status, created_at", {
-          count: from === 0 ? "exact" : undefined,
-        })
-        .order("sale_date", { ascending: false })
-        .order("id", { ascending: false })
-        .range(from, to),
-    ).catch((error: unknown) => handleMissingTable<StockSaleRow>(error)),
+    supabase.rpc("fetch_stock_sold"),
   ]);
 
   // Newest first, independent of the order the API returned.
@@ -1183,8 +882,8 @@ export async function fetchStockOverview(): Promise<StockOverview> {
       right.added_on.localeCompare(left.added_on) ||
       right.created_at.localeCompare(left.created_at),
   );
-  const sales = salesResult?.rows ?? [];
-  const available = entriesResult !== null && salesResult !== null;
+  const sales = requireData(salesResult.data, salesResult.error);
+  const available = entriesResult !== null;
   const warnings: string[] = [];
 
   if (!entriesResult) {
@@ -1192,22 +891,11 @@ export async function fetchStockOverview(): Promise<StockOverview> {
       "Stock tracking is not set up yet. Apply supabase/migrations/20261023000000_stock_entries.sql to your Supabase project.",
     );
   }
-  if (!salesResult) {
-    warnings.push(
-      "Sales data is unavailable, so sold quantities could not be calculated.",
-    );
-  }
   if (entriesResult && !entriesResult.complete) {
     warnings.push(
       "Stock entries exceed the dashboard safety limit; stock totals may be incomplete.",
     );
   }
-  if (salesResult && !salesResult.complete) {
-    warnings.push(
-      `Sales exceed the ${MAX_DASHBOARD_ROWS.toLocaleString("en-IN")} row dashboard safety limit; sold and remaining quantities may be incomplete.`,
-    );
-  }
-
   const units = Object.fromEntries(
     STOCK_UNITS.map((unit) => [unit, emptyStockUnit(unit)]),
   ) as Record<StockUnit, StockUnitSummary>;
@@ -1226,7 +914,6 @@ export async function fetchStockOverview(): Promise<StockOverview> {
     units[unit].trackingSince = firstEntry?.added_on ?? null;
   }
   for (const sale of sales) {
-    if (sale.status !== "completed") continue;
     const since = units[sale.sale_unit].trackingSince;
     if (since && sale.sale_date >= since) {
       units[sale.sale_unit].sold += Number(sale.sale_quantity);
@@ -1244,7 +931,6 @@ export async function fetchStockOverview(): Promise<StockOverview> {
   for (const entry of entries) {
     soldSinceByEntry[entry.id] = sales.reduce(
       (sum, sale) =>
-        sale.status === "completed" &&
         sale.sale_unit === entry.stock_unit &&
         sale.sale_date >= entry.added_on
           ? sum + Number(sale.sale_quantity)
@@ -1274,6 +960,7 @@ export async function fetchStockOverview(): Promise<StockOverview> {
 }
 
 export async function addStockEntry(input: {
+  id: string;
   stockUnit: StockUnit;
   quantity: number;
   addedOn?: string;
@@ -1289,16 +976,38 @@ export async function addStockEntry(input: {
     throw new Error("Packet quantity must be a whole number.");
   }
 
+  const row = {
+    id: input.id,
+    stock_unit: input.stockUnit,
+    quantity: input.quantity,
+    added_on: input.addedOn || getBusinessDate(),
+    note: input.note?.trim() || null,
+  };
   const { data, error } = await getSupabaseClient()
     .from("stock_entries")
-    .insert({
-      stock_unit: input.stockUnit,
-      quantity: input.quantity,
-      added_on: input.addedOn || getBusinessDate(),
-      note: input.note?.trim() || null,
-    })
+    .insert(row)
     .select("id, stock_unit, quantity, added_on, note, created_at")
     .single();
 
-  return requireData(data, error);
+  if (error?.code === "23505") {
+    // An earlier try with this id was saved.
+    const saved = await getSupabaseClient()
+      .from("stock_entries")
+      .select("id, stock_unit, quantity, added_on, note, created_at")
+      .eq("id", input.id)
+      .single();
+    const entry = requireSaved(saved.data, saved.error);
+    if (
+      entry.stock_unit === row.stock_unit &&
+      Number(entry.quantity) === row.quantity &&
+      entry.added_on === row.added_on &&
+      entry.note === row.note
+    ) {
+      return entry;
+    }
+    throw new Error(
+      "This stock entry was already saved with the earlier details. Close this form, refresh, and check the stock history.",
+    );
+  }
+  return requireSaved(data, error);
 }

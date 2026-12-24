@@ -13,6 +13,7 @@ export async function getCustomersWithBalance(): Promise<CustomerSummaryResult> 
 }
 
 export async function createCustomer(input: {
+  id: string;
   name: string;
   phone: string;
   address?: string;
@@ -26,6 +27,7 @@ export async function createCustomer(input: {
   }
 
   const customer = await addCustomer({
+    id: input.id,
     name,
     phone,
     address: input.address?.trim() || undefined,
