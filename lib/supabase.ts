@@ -37,6 +37,8 @@ export type RecentSale = {
   cancelled_at: string | null;
   cancel_reason: string | null;
   created_at: string;
+  bill_id: string | null;
+  bill_line: number;
 };
 
 export type SaleRecord = RecentSale;
@@ -163,7 +165,7 @@ export type DashboardStats = {
 const QUERY_PAGE_SIZE = 500;
 const MAX_DASHBOARD_ROWS = 10_000;
 const SALE_COLUMNS =
-  "id, customer_id, sale_date, total_amount, amount_paid, overpaid_amount, credit_applied, balance, sale_unit, sale_quantity, rate_per_unit, notes, discount_amount, payment_method, status, cancelled_at, cancel_reason, created_at";
+  "id, customer_id, sale_date, total_amount, amount_paid, overpaid_amount, credit_applied, balance, sale_unit, sale_quantity, rate_per_unit, notes, discount_amount, payment_method, status, cancelled_at, cancel_reason, created_at, bill_id, bill_line";
 
 type QueryError = {
   code?: string;
@@ -256,9 +258,11 @@ export function getSupabaseClient(): SupabaseClient<Database> {
 }
 
 function toError(error: QueryError): Error {
-  // The database does not have this function (202) or table (205) yet.
+  // The database does not have this function (202), table (205) or column yet.
   return new Error(
-    error.code === "PGRST202" || error.code === "PGRST205"
+    error.code === "PGRST202" ||
+      error.code === "PGRST205" ||
+      error.code === "42703"
       ? "The database is not up to date. Apply the latest file in supabase/migrations/ to your Supabase project, then refresh."
       : error.message,
   );
@@ -312,7 +316,7 @@ export function getBusinessDate(date = new Date()): string {
   return localDate.toISOString().slice(0, 10);
 }
 
-const RECENT_ROWS = 25;
+const RECENT_ROWS = 60;
 
 function sumMoney(values: number[]): number {
   return Math.round(values.reduce((sum, value) => sum + value, 0) * 100) / 100;
@@ -443,35 +447,86 @@ export async function updateCustomer(input: {
   return requireData(data, error);
 }
 
-export async function addDailySale(input: {
+export type BillItem = {
+  unit: StockUnit;
+  quantity: number;
+  rate: number;
+};
+
+/**
+ * What the customer sees as one bill. Each item is its own row in `sales`;
+ * the money fields here are the sums of `items`.
+ */
+export type Bill = SaleRecord & {
+  items: SaleRecord[];
+  /** Set on an item that is being edited on its own. */
+  partOfBill?: boolean;
+};
+
+export function groupBills(sales: SaleRecord[]): Bill[] {
+  const groups = new Map<string, SaleRecord[]>();
+  for (const sale of sales) {
+    const key = sale.bill_id ?? sale.id;
+    const group = groups.get(key);
+    if (group) group.push(sale);
+    else groups.set(key, [sale]);
+  }
+  return Array.from(groups, ([id, rows]) => {
+    // A cancelled item is left out, unless the whole bill is cancelled.
+    const active = rows.filter((row) => row.status === "completed");
+    const items = (active.length > 0 ? active : rows).sort(
+      (left, right) => left.bill_line - right.bill_line,
+    );
+    const sum = (
+      field:
+        | "total_amount"
+        | "amount_paid"
+        | "overpaid_amount"
+        | "credit_applied"
+        | "balance"
+        | "discount_amount",
+    ) => sumMoney(items.map((item) => Number(item[field])));
+    return {
+      ...items[0],
+      id,
+      total_amount: sum("total_amount"),
+      amount_paid: sum("amount_paid"),
+      overpaid_amount: sum("overpaid_amount"),
+      credit_applied: sum("credit_applied"),
+      balance: sum("balance"),
+      discount_amount: sum("discount_amount"),
+      notes: items.find((item) => item.notes)?.notes ?? null,
+      items,
+    };
+  });
+}
+
+/** Saves a bill and returns its id. */
+export async function addBill(input: {
   id: string;
   customerId: string;
-  saleUnit: "500g" | "1kg" | "bulk";
-  quantity: number;
-  ratePerUnit: number;
+  items: BillItem[];
   amountPaid?: number;
   discount?: number;
   paymentMethod?: "cash" | "upi";
   saleDate?: string;
   notes?: string;
-}): Promise<{
-  id: string;
-  total_amount: number;
-  amount_paid: number;
-  balance: number;
-}> {
+}): Promise<string> {
   if (!input.customerId) throw new Error("Select a customer.");
-  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
-    throw new Error("Quantity must be greater than zero.");
-  }
-  if (
-    input.saleUnit !== "bulk" &&
-    (!Number.isInteger(input.quantity) || input.quantity < 1)
-  ) {
-    throw new Error("Packet quantity must be a whole number.");
-  }
-  if (!Number.isFinite(input.ratePerUnit) || input.ratePerUnit < 0.01) {
-    throw new Error("Rate per unit must be at least 0.01.");
+  if (input.items.length === 0) throw new Error("Quantity must be greater than zero.");
+  for (const item of input.items) {
+    if (!STOCK_UNITS.includes(item.unit)) {
+      throw new Error("Select a valid packet weight.");
+    }
+    if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+      throw new Error("Quantity must be greater than zero.");
+    }
+    if (item.unit !== "bulk" && !Number.isInteger(item.quantity)) {
+      throw new Error("Packet quantity must be a whole number.");
+    }
+    if (!Number.isFinite(item.rate) || item.rate < 0.01) {
+      throw new Error("Rate per unit must be at least 0.01.");
+    }
   }
   if (
     !Number.isFinite(input.amountPaid ?? 0) ||
@@ -479,36 +534,37 @@ export async function addDailySale(input: {
   ) {
     throw new Error("Amount paid cannot be negative.");
   }
-  const gross = billAmount(input.quantity, input.ratePerUnit);
+  const gross = sumMoney(
+    input.items.map((item) => billAmount(item.quantity, item.rate)),
+  );
   const discount = Math.round((input.discount ?? 0) * 100) / 100;
   if (!Number.isFinite(discount) || discount < 0 || discount > gross) {
     throw new Error("Discount must be between zero and the bill total.");
   }
-  const { data, error } = await getSupabaseClient().rpc("add_sale_once", {
+  const { data, error } = await getSupabaseClient().rpc("add_bill_once", {
     p_id: input.id,
     p_customer_id: input.customerId,
-    p_sale_unit: input.saleUnit,
-    p_quantity: input.quantity,
-    p_rate_per_unit: input.ratePerUnit,
+    p_items: input.items,
     p_amount_paid: input.amountPaid ?? 0,
     p_sale_date: input.saleDate || getBusinessDate(),
     p_notes: input.notes?.trim() || null,
     p_discount: discount,
     p_payment_method: input.paymentMethod ?? "cash",
   });
-  const result = requireSaved(data, error);
-  const sale = result[0];
-  if (!sale) throw new Error("Sale was not created.");
-  return sale;
+  return requireSaved(data, error);
 }
 
-export async function fetchSale(saleId: string): Promise<SaleRecord> {
-  const { data, error } = await getSupabaseClient()
-    .from("sales")
-    .select(SALE_COLUMNS)
-    .eq("id", saleId)
-    .single();
-  return requireData(data, error);
+export async function fetchBill(id: string): Promise<Bill> {
+  const supabase = getSupabaseClient();
+  const several = await supabase.from("sales").select(SALE_COLUMNS).eq("bill_id", id);
+  let rows = requireData(several.data, several.error);
+  if (rows.length === 0) {
+    const single = await supabase.from("sales").select(SALE_COLUMNS).eq("id", id);
+    rows = requireData(single.data, single.error);
+  }
+  const [bill] = groupBills(rows);
+  if (!bill) throw new Error("Sale was not found.");
+  return bill;
 }
 
 export async function updateSale(input: {
@@ -566,17 +622,22 @@ export async function updateSale(input: {
   return sale;
 }
 
+/** Cancels one row of `sales`, or with `wholeBill` every item of that bill. */
 export async function cancelSale(
-  saleId: string,
+  id: string,
+  wholeBill: boolean,
   reason?: string,
   cashAction?: "refunded" | "keep",
 ): Promise<void> {
-  if (!saleId) throw new Error("Sale ID is required.");
-  const { error } = await getSupabaseClient().rpc("cancel_sale", {
-    p_sale_id: saleId,
+  if (!id) throw new Error("Sale ID is required.");
+  const details = {
     p_reason: reason?.trim() || null,
     p_cash_action: cashAction ?? null,
-  });
+  };
+  const supabase = getSupabaseClient();
+  const { error } = wholeBill
+    ? await supabase.rpc("cancel_bill", { p_bill_id: id, ...details })
+    : await supabase.rpc("cancel_sale", { p_sale_id: id, ...details });
   if (error) throw toError(error);
 }
 
@@ -858,7 +919,7 @@ export async function fetchStockOverview(): Promise<StockOverview> {
     fetchAllPages<StockEntry>(async (from, to) =>
       await supabase
         .from("stock_entries")
-        .select("id, stock_unit, quantity, added_on, note, created_at", {
+        .select("id, stock_unit, quantity, added_on, note, cost_per_unit, created_at", {
           count: from === 0 ? "exact" : undefined,
         })
         .order("added_on", { ascending: false })
@@ -958,6 +1019,7 @@ export async function addStockEntry(input: {
   quantity: number;
   addedOn?: string;
   note?: string;
+  costPerUnit?: number | null;
 }): Promise<StockEntry> {
   if (!STOCK_UNITS.includes(input.stockUnit)) {
     throw new Error("Select a valid stock type.");
@@ -968,9 +1030,14 @@ export async function addStockEntry(input: {
   if (input.stockUnit !== "bulk" && !Number.isInteger(input.quantity)) {
     throw new Error("Packet quantity must be a whole number.");
   }
+  const cost = input.costPerUnit ?? null;
+  if (cost !== null && (!Number.isFinite(cost) || cost < 0.01)) {
+    throw new Error("Buying price must be at least 0.01.");
+  }
 
   const row = {
     id: input.id,
+    cost_per_unit: cost,
     stock_unit: input.stockUnit,
     quantity: input.quantity,
     added_on: input.addedOn || getBusinessDate(),
@@ -979,14 +1046,14 @@ export async function addStockEntry(input: {
   const { data, error } = await getSupabaseClient()
     .from("stock_entries")
     .insert(row)
-    .select("id, stock_unit, quantity, added_on, note, created_at")
+    .select("id, stock_unit, quantity, added_on, note, cost_per_unit, created_at")
     .single();
 
   if (error?.code === "23505") {
     // An earlier try with this id was saved.
     const saved = await getSupabaseClient()
       .from("stock_entries")
-      .select("id, stock_unit, quantity, added_on, note, created_at")
+      .select("id, stock_unit, quantity, added_on, note, cost_per_unit, created_at")
       .eq("id", input.id)
       .single();
     const entry = requireSaved(saved.data, saved.error);
@@ -994,7 +1061,8 @@ export async function addStockEntry(input: {
       entry.stock_unit === row.stock_unit &&
       Number(entry.quantity) === row.quantity &&
       entry.added_on === row.added_on &&
-      entry.note === row.note
+      entry.note === row.note &&
+      (entry.cost_per_unit === null ? null : Number(entry.cost_per_unit)) === cost
     ) {
       return entry;
     }
@@ -1003,6 +1071,107 @@ export async function addStockEntry(input: {
     );
   }
   return requireSaved(data, error);
+}
+
+export type Expense = Database["public"]["Tables"]["expenses"]["Row"];
+export type Profit =
+  Database["public"]["Functions"]["fetch_profit"]["Returns"];
+
+const EXPENSE_COLUMNS =
+  "id, spent_on, category, amount, payment_method, note, created_at";
+
+export async function fetchProfit(from: string, to: string): Promise<Profit> {
+  const { data, error } = await getSupabaseClient().rpc("fetch_profit", {
+    p_from: from,
+    p_to: to,
+  });
+  return requireData(data, error);
+}
+
+export async function fetchExpenses(from: string, to: string): Promise<Expense[]> {
+  const result = await fetchAllPages<Expense>(async (first, last) =>
+    getSupabaseClient()
+      .from("expenses")
+      .select(EXPENSE_COLUMNS, { count: first === 0 ? "exact" : undefined })
+      .gte("spent_on", from)
+      .lte("spent_on", to)
+      .order("spent_on", { ascending: false })
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(first, last),
+  );
+  if (!result.complete) {
+    throw new Error("Some expenses did not load. Tap refresh to try again.");
+  }
+  return result.rows;
+}
+
+export async function addExpense(input: {
+  id: string;
+  spentOn: string;
+  category: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  note: string;
+}): Promise<void> {
+  const amount = Math.round(input.amount * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Enter the amount spent.");
+  }
+  const row = {
+    id: input.id,
+    spent_on: input.spentOn || getBusinessDate(),
+    category: input.category,
+    amount,
+    payment_method: input.paymentMethod,
+    note: input.note.trim() || null,
+  };
+  const { data, error } = await getSupabaseClient()
+    .from("expenses")
+    .insert(row)
+    .select(EXPENSE_COLUMNS)
+    .single();
+  if (error?.code === "23505") {
+    // An earlier try with this id was saved.
+    const again = await getSupabaseClient()
+      .from("expenses")
+      .select(EXPENSE_COLUMNS)
+      .eq("id", input.id)
+      .single();
+    const saved = requireSaved(again.data, again.error);
+    if (
+      saved.spent_on === row.spent_on &&
+      saved.category === row.category &&
+      Number(saved.amount) === row.amount &&
+      saved.payment_method === row.payment_method &&
+      saved.note === row.note
+    ) {
+      return;
+    }
+    throw new Error(
+      "This expense was already saved with the earlier details. Close this form and check the list.",
+    );
+  }
+  requireSaved(data, error);
+}
+
+export async function deleteExpense(expenseId: string): Promise<void> {
+  const { error } = await getSupabaseClient()
+    .from("expenses")
+    .delete()
+    .eq("id", expenseId)
+    .select("id")
+    .single();
+  if (error) throw toError(error);
+}
+
+/** Price for stock that was added without one. */
+export async function setBuyingPrice(unit: StockUnit, cost: number): Promise<void> {
+  const { error } = await getSupabaseClient().rpc("set_buying_price", {
+    p_stock_unit: unit,
+    p_cost: cost,
+  });
+  if (error) throw toError(error);
 }
 
 export type DayClosing =

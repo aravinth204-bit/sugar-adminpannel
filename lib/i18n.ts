@@ -967,6 +967,104 @@ const TAMIL: Record<string, string> = {
     "{amount} குறைவு",
   "{amount} extra":
     "{amount} அதிகம்",
-  "Money you spent from the cash box is not counted here. These two amounts are not saved.":
-    "கல்லாவிலிருந்து செய்த செலவு இதில் சேராது. இந்த இரண்டு தொகையும் சேமிக்கப்படாது.",
+  "Expenses":
+    "செலவு",
+  "Expenses & Profit":
+    "செலவு & லாபம்",
+  "Add expense":
+    "செலவு சேர்",
+  "Save expense":
+    "செலவைச் சேமி",
+  "Delete expense":
+    "செலவை நீக்கு",
+  "Expense saved ✓":
+    "செலவு சேமிக்கப்பட்டது ✓",
+  "Expense deleted ✓":
+    "செலவு நீக்கப்பட்டது ✓",
+  "Delete this {amount} expense?":
+    "{amount} செலவை நீக்கவா?",
+  "Buying price saved ✓":
+    "வாங்கிய விலை சேமிக்கப்பட்டது ✓",
+  "No expenses this month":
+    "இந்த மாதம் செலவு இல்லை",
+  "Amount spent (₹)":
+    "செலவு தொகை (₹)",
+  "Spent on":
+    "எதற்கு?",
+  "Paid with":
+    "செலுத்திய முறை",
+  "Sugar purchase":
+    "சர்க்கரை கொள்முதல்",
+  "Transport":
+    "வண்டி செலவு",
+  "Packing":
+    "பேக்கிங்",
+  "Salary":
+    "சம்பளம்",
+  "Rent & bills":
+    "வாடகை & பில்",
+  "Tea & food":
+    "டீ & சாப்பாடு",
+  "This lowers the cash, not the profit. Profit uses the buying price you enter in Stock.":
+    "இது கையில் உள்ள பணத்தைக் குறைக்கும், லாபத்தை அல்ல. இருப்பில் கொடுக்கும் வாங்கிய விலையை வைத்தே லாபம் கணக்கிடப்படும்.",
+  "Previous month":
+    "முந்தைய மாதம்",
+  "Next month":
+    "அடுத்த மாதம்",
+  "Buying price of sugar sold":
+    "விற்ற சர்க்கரையின் வாங்கிய விலை",
+  "Profit":
+    "லாபம்",
+  "Loss":
+    "நஷ்டம்",
+  "Sales include money customers still owe.":
+    "வாடிக்கையாளர்கள் இன்னும் தர வேண்டிய பணமும் விற்பனையில் சேரும்.",
+  "{amount} paid for sugar purchases is not taken off again; the buying price covers it.":
+    "சர்க்கரை கொள்முதலுக்குக் கொடுத்த {amount} மீண்டும் கழிக்கப்படாது; வாங்கிய விலையில் அது சேர்ந்துள்ளது.",
+  "To see the profit, enter what you pay for the sugar.":
+    "லாபத்தைப் பார்க்க, சர்க்கரை வாங்கிய விலையை உள்ளிடுங்கள்.",
+  "Buying price of 1 kg loose sugar (₹)":
+    "1 கிலோ லூஸ் வாங்கிய விலை (₹)",
+  "Buying price of one {size} packet (₹)":
+    "ஒரு {size} பாக்கெட் வாங்கிய விலை (₹)",
+  "Buying price per kg (₹)":
+    "கிலோ வாங்கிய விலை (₹)",
+  "Buying price per packet (₹)":
+    "பாக்கெட் வாங்கிய விலை (₹)",
+  "Optional, needed for profit":
+    "விருப்பம்; லாபம் பார்க்கத் தேவை",
+  "What do you want to cancel?":
+    "எதை ரத்து செய்ய வேண்டும்?",
+  "The whole bill":
+    "முழு பில்",
+  "Only {item}":
+    "{item} மட்டும்",
+  "Edit {item}":
+    "{item} திருத்து",
+  "Add another item":
+    "இன்னொரு பொருள் சேர்",
+  "Next item":
+    "அடுத்த பொருள்",
+  "Remove item":
+    "பொருளை நீக்கு",
+  "Money spent is taken off only if you added it in Expenses. These two amounts are not saved.":
+    "செலவில் பதிவு செய்த பணம் மட்டுமே கழிக்கப்படும். இந்த இரண்டு தொகையும் சேமிக்கப்படாது.",
+  "Enter the amount spent.":
+    "செலவு தொகையை உள்ளிடுங்கள்.",
+  "Buying price must be at least 0.01.":
+    "வாங்கிய விலை குறைந்தது 0.01 இருக்க வேண்டும்.",
+  "Unable to load expenses.":
+    "செலவுகளை ஏற்ற முடியவில்லை.",
+  "Unable to save the expense.":
+    "செலவைச் சேமிக்க முடியவில்லை.",
+  "Unable to delete the expense.":
+    "செலவை நீக்க முடியவில்லை.",
+  "Unable to save the price.":
+    "விலையைச் சேமிக்க முடியவில்லை.",
+  "Some expenses did not load. Tap refresh to try again.":
+    "சில செலவுகள் வரவில்லை. மீண்டும் முயல புதுப்பி அழுத்துங்கள்.",
+  "This expense was already saved with the earlier details. Close this form and check the list.":
+    "இந்தச் செலவு முந்தைய விவரங்களுடன் ஏற்கனவே சேமிக்கப்பட்டது. படிவத்தை மூடி பட்டியலைப் பாருங்கள்.",
+  "No stock was added for this size yet. Add it in Stock with its buying price.":
+    "இந்த அளவுக்கு இன்னும் இருப்பு சேர்க்கவில்லை. வாங்கிய விலையுடன் இருப்பில் சேருங்கள்.",
 };

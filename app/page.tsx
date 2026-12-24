@@ -29,6 +29,7 @@ import {
   PackagePlus,
   Printer,
   QrCode,
+  ReceiptIndianRupee,
   RefreshCw,
   Search,
   Settings,
@@ -50,7 +51,8 @@ import {
 import qrcode from "qrcode-generator";
 import {
   addCustomer,
-  addDailySale,
+  addBill,
+  addExpense,
   addStockEntry,
   billAmount,
   cancelSale,
@@ -59,7 +61,12 @@ import {
   deleteStockEntry,
   fetchCustomerLedger,
   fetchDayClosing,
-  fetchSale,
+  fetchBill,
+  fetchExpenses,
+  fetchProfit,
+  groupBills,
+  setBuyingPrice,
+  deleteExpense,
   fetchSalesHistory,
   fetchShopSettings,
   fetchStockOverview,
@@ -76,6 +83,10 @@ import {
   type DayClosing,
   type LedgerEntry,
   type PaymentMethod,
+  type Bill,
+  type BillItem,
+  type Expense,
+  type Profit,
   type SaleRecord,
   type ShopSettings,
   type StockEntry,
@@ -221,7 +232,11 @@ const NAV_ITEMS = [
   { tab: "payments", label: "Dues & Payments", short: "Dues", title: "Dues & Payments", icon: HandCoins },
   { tab: "sales", label: "Sales", short: "Sales", title: "Sales", icon: ShoppingBag },
   { tab: "stock", label: "Stock", short: "Stock", title: "Stock", icon: Boxes },
+  { tab: "expenses", label: "Expenses & Profit", short: "Expenses", title: "Expenses & Profit", icon: ReceiptIndianRupee },
 ] as const;
+
+/** Pages that share the "Sales" button of the bottom menu, as tabs. */
+const SALES_TABS = ["sales", "stock", "expenses"] as const;
 
 type CustomerStatusFilter = "all" | "due" | "advance" | "settled" | "no-sales";
 
@@ -264,6 +279,7 @@ type ModalKind =
   | "opening-balance"
   | "stock"
   | "day-closing"
+  | "expense"
   | "shop-settings"
   | null;
 
@@ -308,7 +324,11 @@ export default function Home() {
   const [statusFilter, setStatusFilter] = useState<CustomerStatusFilter>("all");
   const [modal, setModal] = useState<ModalKind>(null);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
-  const [selectedSale, setSelectedSale] = useState<SaleRecord | null>(null);
+  const [selectedSale, setSelectedSale] = useState<Bill | null>(null);
+  // Empty: cancel the whole bill. Otherwise the one item to cancel.
+  const [cancelItemId, setCancelItemId] = useState("");
+  // Changes when saved data may have changed the profit page.
+  const [moneyVersion, setMoneyVersion] = useState(0);
   const [saleFormCustomerId, setSaleFormCustomerId] = useState("");
   const [viewingCustomer, setViewingCustomer] = useState<Customer | null>(null);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
@@ -323,7 +343,7 @@ export default function Home() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
-  const [savedSale, setSavedSale] = useState<SaleRecord | null>(null);
+  const [savedSale, setSavedSale] = useState<Bill | null>(null);
   const [activeTab, setActiveTab] = useState<
     (typeof NAV_ITEMS)[number]["tab"]
   >("overview");
@@ -529,6 +549,7 @@ export default function Home() {
       await refreshStock();
     }
     void reloadLedger();
+    setMoneyVersion((version) => version + 1);
     return customersRefreshed;
   }
 
@@ -585,7 +606,12 @@ export default function Home() {
     : null;
 
   // Columns of the bottom menu; 2 is the + button. Stock is a tab inside Sales.
-  const navColumn = { overview: 0, customers: 1, payments: 3, sales: 4, stock: 4 }[activeTab];
+  const navColumn = { overview: 0, customers: 1, payments: 3, sales: 4, stock: 4, expenses: 4 }[activeTab];
+
+  const cancelTarget = selectedSale?.items.find((item) => item.id === cancelItemId);
+  const cancelMoney =
+    Number((cancelTarget ?? selectedSale)?.amount_paid ?? 0) +
+    Number((cancelTarget ?? selectedSale)?.overpaid_amount ?? 0);
 
   const monthKey = businessDate.slice(0, 7);
   const monthLabel = new Intl.DateTimeFormat(dateLocale(), {
@@ -654,8 +680,14 @@ export default function Home() {
 
   function openSaleModal(
     kind: "edit-sale" | "cancel-sale" | "receipt",
-    sale: SaleRecord,
+    sale: Bill,
   ) {
+    if (kind === "edit-sale") {
+      // Items are edited one at a time, from the bill.
+      if (sale.items.length > 1) kind = "receipt";
+      else sale = { ...sale.items[0], items: sale.items, partOfBill: sale.partOfBill };
+    }
+    setCancelItemId("");
     setFormError("");
     setSuccessMessage("");
     setSelectedCustomer(null);
@@ -871,10 +903,7 @@ export default function Home() {
     let createdCustomer: { id: string; name: string } | null = null;
     try {
       let customerId = String(form.get("customerId") ?? "");
-      const saleUnit = form.get("saleUnit");
-      if (saleUnit !== "500g" && saleUnit !== "1kg" && saleUnit !== "bulk") {
-        throw new Error("Select a valid packet weight.");
-      }
+      const items = JSON.parse(String(form.get("items"))) as BillItem[];
       if (!customerId) throw new Error("Select a customer.");
       if (customerId === "__new_customer__") {
         const phone = String(form.get("newCustomerPhone") ?? "").trim();
@@ -890,12 +919,10 @@ export default function Home() {
         createdCustomer = customer;
       }
 
-      const saved = await addDailySale({
+      const savedId = await addBill({
         id: requestId.current,
         customerId,
-        saleUnit,
-        quantity: Number(form.get("quantity")),
-        ratePerUnit: Number(form.get("ratePerUnit")),
+        items,
         amountPaid: Number(form.get("amountPaid") || 0),
         discount: Number(form.get("discount") || 0),
         paymentMethod: form.get("paymentMethod") === "upi" ? "upi" : "cash",
@@ -904,7 +931,7 @@ export default function Home() {
       });
       const [customersRefreshed, savedRecord] = await Promise.all([
         refreshSaleData(),
-        fetchSale(saved.id).catch(() => null),
+        fetchBill(savedId).catch(() => null),
       ]);
       setSavedSale(savedRecord);
       setModal(null);
@@ -978,7 +1005,8 @@ export default function Home() {
     try {
       const cashAction = form.get("cashAction");
       await cancelSale(
-        selectedSale.id,
+        cancelItemId || (selectedSale.bill_id ?? selectedSale.id),
+        !cancelItemId && selectedSale.bill_id !== null,
         String(form.get("reason") ?? ""),
         cashAction === "refunded" || cashAction === "keep"
           ? cashAction
@@ -1143,6 +1171,58 @@ export default function Home() {
     }
   }
 
+  async function handleAddExpense(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSaving(true);
+    setFormError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      await addExpense({
+        id: requestId.current,
+        spentOn: String(form.get("spentOn") ?? today()),
+        category: String(form.get("category") ?? "other"),
+        amount: Number(form.get("amount")),
+        paymentMethod: String(form.get("paymentMethod") ?? "cash") as PaymentMethod,
+        note: String(form.get("note") ?? ""),
+      });
+      setModal(null);
+      setSuccessMessage("Expense saved ✓");
+      setMoneyVersion((version) => version + 1);
+    } catch (error) {
+      setFormError(
+        error instanceof Error ? error.message : "Unable to save the expense.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteExpense(expense: Expense) {
+    if (
+      saving ||
+      !(await ask({
+        title: t("Delete this {amount} expense?", { amount: formatMoney(Number(expense.amount)) }),
+        detail: `${expenseLabel(expense.category)} · ${formatDate(expense.spent_on)}`,
+        yes: t("Delete"),
+        no: t("Cancel"),
+      }))
+    ) {
+      return;
+    }
+    setSaving(true);
+    try {
+      await deleteExpense(expense.id);
+      setSuccessMessage("Expense deleted ✓");
+      setMoneyVersion((version) => version + 1);
+    } catch (error) {
+      setDataError(
+        error instanceof Error ? error.message : "Unable to delete the expense.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleShopSettings(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSaving(true);
@@ -1215,8 +1295,10 @@ export default function Home() {
         quantity: Number(form.get("quantity")),
         addedOn: String(form.get("addedOn") ?? today()),
         note: String(form.get("note") ?? ""),
+        costPerUnit: form.get("costPerUnit") ? Number(form.get("costPerUnit")) : null,
       });
       setModal(null);
+      setMoneyVersion((version) => version + 1);
       setSuccessMessage("Stock update saved. Current stock is refreshed below.");
       await refreshStock();
     } catch (error) {
@@ -1425,15 +1507,16 @@ export default function Home() {
         </header>
 
         <div className="mx-auto max-w-[1440px] px-4 pb-[calc(7rem+env(safe-area-inset-bottom))] pt-4 sm:px-8 sm:pt-8 lg:px-10 lg:pb-12">
-          {!activeCustomer && (activeTab === "sales" || activeTab === "stock") && (
-            <div className="relative grid grid-cols-2 rounded-2xl bg-[#e9ede6] p-1 lg:hidden">
+          {!activeCustomer && SALES_TABS.some((tab) => tab === activeTab) && (
+            <div className="relative grid grid-cols-3 rounded-2xl bg-[#e9ede6] p-1 lg:hidden">
               <span
                 aria-hidden="true"
-                className={`absolute inset-y-1 left-1 w-[calc(50%-0.25rem)] rounded-xl bg-white shadow-sm transition-transform duration-200 ease-out motion-reduce:transition-none ${
-                  activeTab === "stock" ? "translate-x-full" : ""
-                }`}
+                className={`absolute inset-y-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-xl bg-white shadow-sm transition-transform duration-200 ease-out motion-reduce:transition-none`}
+                style={{
+                  transform: `translateX(${SALES_TABS.findIndex((tab) => tab === activeTab) * 100}%)`,
+                }}
               />
-              {(["sales", "stock"] as const).map((tab) => (
+              {SALES_TABS.map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -1445,7 +1528,7 @@ export default function Home() {
                       : "text-[#5f6c63]"
                   }`}
                 >
-                  {tab === "sales" ? t("Sales") : t("Stock")}
+                  {tab === "sales" ? t("Sales") : tab === "stock" ? t("Stock") : t("Expenses")}
                 </button>
               ))}
             </div>
@@ -1469,7 +1552,7 @@ export default function Home() {
           {activeTab !== "overview" && (
             <h2
               className={`text-2xl font-bold tracking-[-0.035em] text-[#25372c] sm:text-[32px] ${
-                activeTab === "sales" || activeTab === "stock" ? "max-lg:sr-only" : ""
+                SALES_TABS.some((tab) => tab === activeTab) ? "max-lg:sr-only" : ""
               }`}
             >
               {t(NAV_ITEMS.find((item) => item.tab === activeTab)?.title ?? "")}
@@ -1596,7 +1679,7 @@ export default function Home() {
                 />
                 <DashboardTransactions
                   loading={homeLoading && !dashboardData}
-                  sales={dashboardData?.recentSales ?? []}
+                  sales={groupBills(dashboardData?.recentSales ?? [])}
                   payments={dashboardData?.recentPayments ?? []}
                   customers={customers}
                   onViewAll={() => goToTab("sales")}
@@ -1946,6 +2029,19 @@ export default function Home() {
             />
           )}
 
+          {activeTab === "expenses" && (
+            <ExpensesPage
+              version={moneyVersion}
+              onAdd={() => openModal("expense")}
+              onDelete={(expense) => void handleDeleteExpense(expense)}
+              onAddStock={() => openModal("stock")}
+              onPriceSaved={() => {
+                setSuccessMessage("Buying price saved ✓");
+                setMoneyVersion((version) => version + 1);
+              }}
+            />
+          )}
+
           {activeTab === "stock" && (
             <StockPage
               data={stock}
@@ -2115,8 +2211,8 @@ export default function Home() {
               const active =
                 !activeCustomer &&
                 (activeTab === item.tab ||
-                  // Stock is a tab inside Sales on phones.
-                  (item.tab === "sales" && activeTab === "stock"));
+                  // On phones the other two are tabs inside Sales.
+                  (item.tab === "sales" && SALES_TABS.some((tab) => tab === activeTab)));
               return (
                 <button
                   key={item.tab}
@@ -2295,26 +2391,49 @@ export default function Home() {
                   <div className="flex justify-between gap-3">
                     <span>{t("Items")}</span>
                     <span className="font-semibold text-[#5e3f38]">
-                      {saleItemsLabel(selectedSale)}
+                      {saleItemsLabel(cancelTarget ?? selectedSale)}
                     </span>
                   </div>
                   <div className="flex justify-between gap-3">
                     <span>{t("Total")}</span>
                     <span className="font-semibold text-[#5e3f38]">
-                      {formatMoney(Number(selectedSale.total_amount))}
+                      {formatMoney(Number((cancelTarget ?? selectedSale).total_amount))}
                     </span>
                   </div>
                 </div>
               </div>
-              {Number(selectedSale.amount_paid) +
-                Number(selectedSale.overpaid_amount) >
-                0 && (
+              {selectedSale.items.length > 1 && (
                 <fieldset className="rounded-xl border border-[#e4e8e1] p-4">
                   <legend className="px-1 text-sm font-medium text-[#47574b]">
-                    {formatMoney(
-                      Number(selectedSale.amount_paid) +
-                        Number(selectedSale.overpaid_amount),
-                    )}{" "}
+                    {t("What do you want to cancel?")}
+                  </legend>
+                  {[{ id: "", label: t("The whole bill") }]
+                    .concat(
+                      selectedSale.items.map((item) => ({
+                        id: item.id,
+                        label: t("Only {item}", { item: saleItemsLabel(item) }),
+                      })),
+                    )
+                    .map(({ id, label }) => (
+                      <label
+                        key={id}
+                        className="flex min-h-11 items-center gap-3 text-sm text-[#25372c]"
+                      >
+                        <input
+                          type="radio"
+                          name="cancelItem"
+                          checked={cancelItemId === id}
+                          onChange={() => setCancelItemId(id)}
+                        />
+                        {label}
+                      </label>
+                    ))}
+                </fieldset>
+              )}
+              {cancelMoney > 0 && (
+                <fieldset className="rounded-xl border border-[#e4e8e1] p-4">
+                  <legend className="px-1 text-sm font-medium text-[#47574b]">
+                    {formatMoney(cancelMoney)}{" "}
                     {t("was received on this sale. Where is it now?")}
                   </legend>
                   <label className="flex min-h-11 items-center gap-3 text-sm text-[#25372c]">
@@ -2367,7 +2486,13 @@ export default function Home() {
               customer={customers.find(
                 (customer) => customer.id === selectedSale.customer_id,
               )}
-              onEdit={() => openSaleModal("edit-sale", selectedSale)}
+              onEdit={(item) =>
+                openSaleModal("edit-sale", {
+                  ...item,
+                  items: [item],
+                  partOfBill: selectedSale.items.length > 1,
+                })
+              }
               onCancel={() => openSaleModal("cancel-sale", selectedSale)}
             />
           )}
@@ -2447,6 +2572,15 @@ export default function Home() {
               <FormError message={formError} />
               <ModalActions onCancel={closeModal} saving={saving} submitLabel={t("Save")} />
             </form>
+          )}
+
+          {modal === "expense" && (
+            <ExpenseForm
+              saving={saving}
+              error={formError}
+              onSubmit={handleAddExpense}
+              onCancel={closeModal}
+            />
           )}
 
           {modal === "stock" && (
@@ -2966,6 +3100,17 @@ function StockForm({
           step={isBulk ? "0.001" : "1"}
           required
           placeholder={isBulk ? "e.g. 50" : "e.g. 200"}
+        />
+      </Field>
+      <Field label={isBulk ? t("Buying price per kg (₹)") : t("Buying price per packet (₹)")}>
+        <input
+          className={inputClass}
+          name="costPerUnit"
+          type="number"
+          inputMode="decimal"
+          min="0.01"
+          step="0.01"
+          placeholder={t("Optional, needed for profit")}
         />
       </Field>
       <Field label={t("Stock added on")} required>
@@ -4136,7 +4281,10 @@ function DashboardTransactions({
   );
 }
 
-function saleItemsLabel(sale: SaleRecord) {
+function saleItemsLabel(sale: SaleRecord | Bill): string {
+  if ("items" in sale && sale.items.length > 1) {
+    return sale.items.map((item) => saleItemsLabel(item)).join(" + ");
+  }
   return sale.sale_unit === "bulk"
     ? t("{count} kg bulk", { count: Number(sale.sale_quantity) })
     : `${Number(sale.sale_quantity)} × ${sale.sale_unit}`;
@@ -4217,7 +4365,7 @@ function saleStatusBadge(sale: SaleRecord, currentDue = Number(sale.balance)) {
 }
 
 function SalesManagement({
-  sales,
+  sales: saleRows,
   customers,
   loading,
   error,
@@ -4230,11 +4378,12 @@ function SalesManagement({
   customers: Customer[];
   loading: boolean;
   error: string;
-  onEdit: (sale: SaleRecord) => void;
-  onCancel: (sale: SaleRecord) => void;
-  onReceipt: (sale: SaleRecord) => void;
+  onEdit: (sale: Bill) => void;
+  onCancel: (sale: Bill) => void;
+  onReceipt: (sale: Bill) => void;
   onRetry: () => void;
 }) {
+  const sales = useMemo(() => groupBills(saleRows), [saleRows]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<
     "all" | "completed" | "cancelled"
@@ -4452,10 +4601,12 @@ function SalesManagement({
                         <span className="inline-flex rounded-md bg-[#f2f5ef] px-2 py-0.5 text-xs font-semibold text-[#47574b]">
                           {saleItemsLabel(sale)}
                         </span>
-                        <span className="mt-1 block text-xs text-[#5f6c63]">
-                          @ {formatMoney(Number(sale.rate_per_unit))}
-                          {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
-                        </span>
+                        {sale.items.length === 1 && (
+                          <span className="mt-1 block text-xs text-[#5f6c63]">
+                            @ {formatMoney(Number(sale.rate_per_unit))}
+                            {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
+                          </span>
+                        )}
                         {Number(sale.discount_amount) > 0 && (
                           <span className="mt-0.5 block text-xs font-medium text-[#9a6133]">
                             {t("Discount")} {formatMoney(Number(sale.discount_amount))}
@@ -4687,9 +4838,9 @@ function ReceiptView({
   onEdit,
   onCancel,
 }: {
-  sale: SaleRecord;
+  sale: Bill;
   customer: Customer | undefined;
-  onEdit: () => void;
+  onEdit: (item: SaleRecord) => void;
   onCancel: () => void;
 }) {
   const total = Number(sale.total_amount);
@@ -4733,19 +4884,29 @@ function ReceiptView({
           </div>
         )}
         <div className="my-3 border-t border-dashed border-[#cfd6cc]" />
-        <div className="flex justify-between gap-4">
-          <span className="text-[#5f6c63]">{t("Items")}</span>
-          <span className="text-right font-semibold">
-            {saleItemsLabel(sale)}
-          </span>
-        </div>
-        <div className="flex justify-between gap-4">
-          <span className="text-[#5f6c63]">{t("Rate")}</span>
-          <span>
-            {formatMoney(Number(sale.rate_per_unit))}
-            {sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}
-          </span>
-        </div>
+        {sale.items.map((item) => (
+          <div key={item.id} className="flex items-center justify-between gap-3">
+            <span className="min-w-0">
+              <span className="font-semibold">{saleItemsLabel(item)}</span>
+              <span className="text-[#5f6c63]">
+                {" "}@ {formatMoney(Number(item.rate_per_unit))}
+              </span>
+            </span>
+            <span className="flex items-center gap-1">
+              {formatMoney(Number(item.total_amount) + Number(item.discount_amount))}
+              {sale.items.length > 1 && sale.status === "completed" && (
+                <button
+                  type="button"
+                  aria-label={t("Edit {item}", { item: saleItemsLabel(item) })}
+                  onClick={() => onEdit(item)}
+                  className="-my-1 -mr-3 flex h-10 w-10 items-center justify-center text-[#285d42]"
+                >
+                  <Edit size={15} />
+                </button>
+              )}
+            </span>
+          </div>
+        ))}
         {discount > 0 && (
           <>
             <div className="flex justify-between gap-4">
@@ -4832,7 +4993,13 @@ function ReceiptView({
         </p>
       )}
       <div
-        className={`grid gap-2 ${sale.status === "completed" ? "grid-cols-3" : "grid-cols-1"}`}
+        className={`grid gap-2 ${
+          sale.status !== "completed"
+            ? "grid-cols-1"
+            : sale.items.length > 1
+              ? "grid-cols-2"
+              : "grid-cols-3"
+        }`}
       >
         <button
           type="button"
@@ -4844,10 +5011,16 @@ function ReceiptView({
         </button>
         {sale.status === "completed" && (
           <>
-            <button type="button" className={secondaryButton} onClick={onEdit}>
-              <Edit size={15} />
-              {t("Edit")}
-            </button>
+            {sale.items.length === 1 && (
+              <button
+                type="button"
+                className={secondaryButton}
+                onClick={() => onEdit(sale.items[0])}
+              >
+                <Edit size={15} />
+                {t("Edit")}
+              </button>
+            )}
             <button
               type="button"
               className={`${secondaryButton} whitespace-nowrap !px-2 !text-[#b25543]`}
@@ -4864,7 +5037,7 @@ function ReceiptView({
 }
 
 /** wa.me link with the bill as text, or null without a usable phone number. */
-function getBillWhatsAppUrl(sale: SaleRecord, customer: Customer | undefined) {
+function getBillWhatsAppUrl(sale: Bill, customer: Customer | undefined) {
   const phone = safeWhatsAppPhone(customer?.phone ?? null);
   if (!customer || !phone) return null;
   const total = Number(sale.total_amount);
@@ -4876,7 +5049,10 @@ function getBillWhatsAppUrl(sale: SaleRecord, customer: Customer | undefined) {
     `${customer.name} · ${formatDate(sale.sale_date)}`,
     ...(sale.status === "cancelled" ? [`*${t("CANCELLED")}*`] : []),
     "",
-    `${saleItemsLabel(sale)} @ ${formatMoney(Number(sale.rate_per_unit))} = ${formatMoney(total + discount)}`,
+    ...sale.items.map(
+      (item) =>
+        `${saleItemsLabel(item)} @ ${formatMoney(Number(item.rate_per_unit))} = ${formatMoney(Number(item.total_amount) + Number(item.discount_amount))}`,
+    ),
     ...(discount > 0 ? [`${t("Discount")}: -${formatMoney(discount)}`] : []),
     `*${t("Bill total")}: ${formatMoney(total)}*`,
     ...(creditUsed > 0 ? [`${t("Advance used")}: ${formatMoney(creditUsed)}`] : []),
@@ -4910,7 +5086,7 @@ function escapeHtml(value: string) {
   });
 }
 
-function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
+function printReceipt(sale: Bill, customer: Customer | undefined) {
   const total = Number(sale.total_amount);
   const discount = Number(sale.discount_amount);
   const gross = total + discount;
@@ -4958,8 +5134,12 @@ function printReceipt(sale: SaleRecord, customer: Customer | undefined) {
     <div class="row"><span class="muted">${t("Customer")}</span><span class="strong">${escapeHtml(customer?.name ?? t("Customer"))}</span></div>
     ${customer?.phone ? `<div class="row"><span class="muted">${t("Phone")}</span><span>${escapeHtml(customer.phone)}</span></div>` : ""}
     <div class="divider"></div>
-    <div class="row"><span class="muted">${t("Items")}</span><span class="strong">${escapeHtml(saleItemsLabel(sale))}</span></div>
-    <div class="row"><span class="muted">${t("Rate")}</span><span>${escapeHtml(formatMoney(Number(sale.rate_per_unit)))}${sale.sale_unit === "bulk" ? ` ${t("/ kg")}` : ` ${t("each")}`}</span></div>
+    ${sale.items
+      .map(
+        (item) =>
+          `<div class="row"><span><span class="strong">${escapeHtml(saleItemsLabel(item))}</span> <span class="muted">@ ${escapeHtml(formatMoney(Number(item.rate_per_unit)))}</span></span><span>${escapeHtml(formatMoney(Number(item.total_amount) + Number(item.discount_amount)))}</span></div>`,
+      )
+      .join("")}
     ${discount > 0 ? `<div class="row"><span class="muted">${t("Amount")}</span><span>${escapeHtml(formatMoney(gross))}</span></div><div class="row"><span class="muted">${t("Discount")}</span><span>- ${escapeHtml(formatMoney(discount))}</span></div>` : ""}
     <div class="divider"></div>
     <div class="row total"><span>${t("Bill total")}</span><span>${escapeHtml(formatMoney(total))}</span></div>
@@ -5180,6 +5360,8 @@ function modalTitle(modal: Exclude<ModalKind, null>) {
       return t("WhatsApp reminder");
     case "opening-balance":
       return t("Old balance");
+    case "expense":
+      return t("Add expense");
     case "day-closing":
       return t("Day closing");
     case "shop-settings":
@@ -5460,7 +5642,7 @@ function SaleForm({
 }: {
   shop: ShopSettings | null;
   customers: Customer[];
-  sale?: SaleRecord | null;
+  sale?: Bill | null;
   initialCustomerId?: string;
   forcedCustomerId?: string;
   saving: boolean;
@@ -5506,7 +5688,36 @@ function SaleForm({
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "upi">(
     sale?.payment_method ?? "cash",
   );
-  const gross = billAmount(Number(quantity || 0), Number(price || 0));
+  // Items already put on this bill; the fields below hold the next one.
+  const [added, setAdded] = useState<BillItem[]>([]);
+  const usesFields = added.length === 0 || quantity !== "";
+  const current: BillItem = {
+    unit: saleUnit,
+    quantity: Number(quantity || 0),
+    rate: Number(price || 0),
+  };
+  const items = usesFields ? [...added, current] : added;
+  const gross =
+    Math.round(
+      items.reduce((sum, item) => sum + billAmount(item.quantity, item.rate), 0) * 100,
+    ) / 100;
+  const quantityRef = useRef<HTMLInputElement>(null);
+  const priceRef = useRef<HTMLInputElement>(null);
+
+  function addItem() {
+    if (!quantityRef.current?.reportValidity() || !priceRef.current?.reportValidity()) {
+      return;
+    }
+    const next = [...added, current];
+    setAdded(next);
+    setQuantity("");
+    // Most bills do not repeat a size, so offer one that is not used yet.
+    const unit =
+      STOCK_UNIT_ORDER.find((value) => !next.some((item) => item.unit === value)) ??
+      saleUnit;
+    setSaleUnit(unit);
+    setPrice(rememberedRate(unit));
+  }
   const discountValue = Math.max(0, Number(discount || 0));
   const total = Math.max(0, Math.round((gross - discountValue) * 100) / 100);
   const isNewCustomer = !isEditing && customerId === NEW_CUSTOMER_ID;
@@ -5618,8 +5829,39 @@ function SaleForm({
         </div>
       )}
 
+      <input type="hidden" name="items" value={JSON.stringify(items)} />
+      {added.length > 0 && (
+        <ul className="divide-y divide-[#e2ebe0] rounded-2xl border border-[#d5e2d3] bg-[#f8fbf7] px-4">
+          {added.map((item, index) => (
+            <li key={index} className="flex items-center gap-2 py-1.5 text-sm">
+              <span className="min-w-0 flex-1">
+                <span className="font-semibold text-[#25372c]">
+                  {item.unit === "bulk"
+                    ? t("{count} kg bulk", { count: item.quantity })
+                    : `${item.quantity} × ${item.unit}`}
+                </span>
+                <span className="text-[#5f6c63]"> @ {formatMoney(item.rate)}</span>
+              </span>
+              <span className="font-bold tabular-nums text-[#25372c]">
+                {formatMoney(billAmount(item.quantity, item.rate))}
+              </span>
+              <button
+                type="button"
+                aria-label={t("Remove item")}
+                onClick={() => setAdded(added.filter((_, other) => other !== index))}
+                className="-mr-3 flex h-11 w-11 items-center justify-center text-[#b25543]"
+              >
+                <X size={17} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
       <div>
-        <p className="text-sm font-medium text-[#47574b]">{t("What was sold?")}</p>
+        <p className="text-sm font-medium text-[#47574b]">
+          {added.length > 0 ? t("Next item") : t("What was sold?")}
+        </p>
         <div className="mt-1.5 grid grid-cols-3 gap-2">
           {unitOptions.map((option) => {
             const active = saleUnit === option.value;
@@ -5664,9 +5906,10 @@ function SaleForm({
               type="number"
               inputMode={saleUnit === "bulk" ? "decimal" : "numeric"}
               name="quantity"
+              ref={quantityRef}
               min={saleUnit === "bulk" ? "0.001" : "1"}
               step={saleUnit === "bulk" ? "0.001" : "1"}
-              required
+              required={usesFields}
               value={quantity}
               onChange={(event) => setQuantity(event.target.value)}
               placeholder="0"
@@ -5687,9 +5930,10 @@ function SaleForm({
             type="number"
             inputMode="decimal"
             name="ratePerUnit"
+            ref={priceRef}
             min="0.01"
             step="0.01"
-            required
+            required={usesFields}
             value={price}
             onChange={(event) => {
               setPrice(event.target.value);
@@ -5699,6 +5943,17 @@ function SaleForm({
           />
         </Field>
       </div>
+
+      {!isEditing && added.length < 9 && Number(quantity) > 0 && (
+        <button
+          type="button"
+          onClick={addItem}
+          className={`${secondaryButton} !-mt-2 w-full border-dashed !text-[#285d42]`}
+        >
+          <Plus size={16} />
+          {t("Add another item")}
+        </button>
+      )}
 
       <div className="rounded-2xl bg-[#f4f8f3] p-4">
         <div className="flex items-baseline justify-between">
@@ -5776,6 +6031,7 @@ function SaleForm({
                 key={method}
                 type="button"
                 aria-pressed={paymentMethod === method}
+                disabled={sale?.partOfBill}
                 onClick={() => setPaymentMethod(method)}
                 className={`rounded-lg px-3.5 text-sm font-semibold transition ${
                   paymentMethod === method
@@ -5832,6 +6088,8 @@ function SaleForm({
                 name="saleDate"
                 defaultValue={sale?.sale_date ?? today()}
                 max={today()}
+                // The other items of the bill keep the date.
+                readOnly={sale?.partOfBill}
                 required
               />
             </Field>
@@ -5951,6 +6209,423 @@ function UpiQr({ shop, amount }: { shop: ShopSettings | null; amount: number }) 
 
 const PAYMENT_METHODS: PaymentMethod[] = ["cash", "upi", "bank", "other"];
 
+const EXPENSE_CATEGORIES: Record<string, string> = {
+  stock: "Sugar purchase",
+  transport: "Transport",
+  packing: "Packing",
+  salary: "Salary",
+  rent: "Rent & bills",
+  food: "Tea & food",
+  other: "Other",
+};
+
+function expenseLabel(category: string) {
+  return t(EXPENSE_CATEGORIES[category] ?? "Other");
+}
+
+/** Buttons of which exactly one is on, sent with the form as `name`. */
+function ChoiceButtons({
+  name,
+  value,
+  options,
+  onChange,
+}: {
+  name: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-2">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          aria-pressed={value === option.value}
+          onClick={() => onChange(option.value)}
+          className={`h-10 rounded-full border px-3.5 text-sm font-semibold transition active:scale-95 ${
+            value === option.value
+              ? "border-[#285d42] bg-[#285d42] text-white"
+              : "border-[#e2e6df] bg-white text-[#5f6c63]"
+          }`}
+        >
+          {option.label}
+        </button>
+      ))}
+      <input type="hidden" name={name} value={value} />
+    </div>
+  );
+}
+
+function ExpenseForm({
+  saving,
+  error,
+  onSubmit,
+  onCancel,
+}: {
+  saving: boolean;
+  error: string;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onCancel: () => void;
+}) {
+  const [category, setCategory] = useState("transport");
+  const [method, setMethod] = useState("cash");
+
+  return (
+    <form onSubmit={onSubmit} className="space-y-4">
+      <Field label={t("Amount spent (₹)")} required>
+        <input
+          className={`${inputClass} !h-12 text-base font-bold`}
+          name="amount"
+          type="number"
+          inputMode="decimal"
+          min="0.01"
+          step="0.01"
+          required
+          placeholder="0"
+        />
+      </Field>
+      <Field label={t("Spent on")} asGroup>
+        <ChoiceButtons
+          name="category"
+          value={category}
+          onChange={setCategory}
+          options={Object.keys(EXPENSE_CATEGORIES).map((value) => ({
+            value,
+            label: expenseLabel(value),
+          }))}
+        />
+      </Field>
+      {category === "stock" && (
+        <p className="rounded-xl bg-[#f4f8f3] px-3 py-2 text-xs leading-5 text-[#47574b]">
+          {t("This lowers the cash, not the profit. Profit uses the buying price you enter in Stock.")}
+        </p>
+      )}
+      <Field label={t("Paid with")} asGroup>
+        <ChoiceButtons
+          name="paymentMethod"
+          value={method}
+          onChange={setMethod}
+          options={PAYMENT_METHODS.map((value) => ({
+            value,
+            label: paymentMethodLabel(value),
+          }))}
+        />
+      </Field>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label={t("Date")} required>
+          <input
+            className={inputClass}
+            name="spentOn"
+            type="date"
+            defaultValue={today()}
+            max={today()}
+            required
+          />
+        </Field>
+        <Field label={t("Note")}>
+          <input
+            className={inputClass}
+            name="note"
+            maxLength={240}
+            placeholder={t("Optional")}
+          />
+        </Field>
+      </div>
+      <FormError message={error} />
+      <ModalActions onCancel={onCancel} saving={saving} submitLabel={t("Save expense")} />
+    </form>
+  );
+}
+
+/** First and last day of a "YYYY-MM" month. */
+function monthRange(month: string): [string, string] {
+  const [year, number] = month.split("-").map(Number);
+  const days = new Date(year, number, 0).getDate();
+  return [`${month}-01`, `${month}-${days}`];
+}
+
+function ExpensesPage({
+  version,
+  onAdd,
+  onDelete,
+  onAddStock,
+  onPriceSaved,
+}: {
+  version: number;
+  onAdd: () => void;
+  onDelete: (expense: Expense) => void;
+  onAddStock: () => void;
+  onPriceSaved: () => void;
+}) {
+  const [month, setMonth] = useState(() => today().slice(0, 7));
+  const [loaded, setLoaded] = useState<{
+    month: string;
+    profit: Profit;
+    expenses: Expense[];
+  } | null>(null);
+  const [error, setError] = useState("");
+  const [retries, setRetries] = useState(0);
+
+  useEffect(() => {
+    let current = true;
+    setError("");
+    const [from, to] = monthRange(month);
+    Promise.all([fetchProfit(from, to), fetchExpenses(from, to)]).then(
+      ([profit, expenses]) => {
+        if (current) setLoaded({ month, profit, expenses });
+      },
+      (reason: unknown) => {
+        if (!current) return;
+        setLoaded(null);
+        setError(
+          reason instanceof Error ? reason.message : "Unable to load expenses.",
+        );
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [month, version, retries]);
+
+  const moveMonth = (step: number) => {
+    const [year, number] = month.split("-").map(Number);
+    const next = new Date(year, number - 1 + step, 1);
+    setMonth(
+      `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}`,
+    );
+  };
+  const monthName = new Intl.DateTimeFormat(dateLocale(), {
+    month: "long",
+    year: "numeric",
+  }).format(new Date(`${month}-01T12:00:00`));
+
+  // Never show another month's numbers under this month's name.
+  const data = loaded?.month === month ? loaded : null;
+  const profit = data?.profit;
+  const missing = profit?.missing_price ?? [];
+  const result = profit
+    ? Math.round((profit.sales - profit.goods_cost - profit.expenses) * 100) / 100
+    : 0;
+
+  return (
+    <section className="mt-4 space-y-4 lg:mt-8 lg:max-w-2xl">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center rounded-xl border border-[#e2e6df] bg-white">
+          <button
+            type="button"
+            aria-label={t("Previous month")}
+            onClick={() => moveMonth(-1)}
+            className="flex h-11 w-10 items-center justify-center text-[#47574b]"
+          >
+            <ChevronRight size={18} className="rotate-180" />
+          </button>
+          <span className="min-w-[6.5rem] text-center text-sm font-semibold text-[#25372c]">
+            {monthName}
+          </span>
+          <button
+            type="button"
+            aria-label={t("Next month")}
+            onClick={() => moveMonth(1)}
+            disabled={month >= today().slice(0, 7)}
+            className="flex h-11 w-10 items-center justify-center text-[#47574b] disabled:opacity-30"
+          >
+            <ChevronRight size={18} />
+          </button>
+        </div>
+        <button
+          type="button"
+          className={`${primaryButton} whitespace-nowrap !px-3.5`}
+          onClick={onAdd}
+        >
+          <Plus size={16} />
+          {t("Add expense")}
+        </button>
+      </div>
+
+      {error && (
+        <div className="space-y-2">
+          <FormError message={error} />
+          <button
+            type="button"
+            className={secondaryButton}
+            onClick={() => setRetries((count) => count + 1)}
+          >
+            {t("Try again")}
+          </button>
+        </div>
+      )}
+
+      {!data && !error && (
+        <div className="rounded-[22px] border border-[#e8ece5] bg-white">
+          <SkeletonRows label={t("Loading…")} />
+        </div>
+      )}
+
+      {data && profit && (
+        <>
+          <div className="rounded-[22px] border border-[#e8ece5] bg-white p-4 shadow-[0_1px_2px_rgba(25,45,32,0.04)] sm:p-5">
+            <dl className="space-y-2.5 text-sm">
+              {(
+                [
+                  [t("Sales"), formatMoney(profit.sales)],
+                  [
+                    t("Buying price of sugar sold"),
+                    missing.length > 0 ? "?" : `− ${formatMoney(profit.goods_cost)}`,
+                  ],
+                  [t("Expenses"), `− ${formatMoney(profit.expenses)}`],
+                ] as const
+              ).map(([label, value]) => (
+                <div key={label} className="flex items-baseline justify-between gap-3">
+                  <dt className="text-[#5f6c63]">{label}</dt>
+                  <dd className="whitespace-nowrap font-semibold tabular-nums text-[#25372c]">{value}</dd>
+                </div>
+              ))}
+              <div className="flex items-baseline justify-between gap-3 border-t border-[#eef0eb] pt-3">
+                <dt className="text-base font-bold text-[#25372c]">
+                  {missing.length > 0 || result >= 0 ? t("Profit") : t("Loss")}
+                </dt>
+                <dd
+                  className={`text-2xl font-bold tracking-[-0.03em] tabular-nums ${
+                    missing.length > 0
+                      ? "text-[#5f6c63]"
+                      : result >= 0
+                        ? "text-[#285d42]"
+                        : "text-red-600"
+                  }`}
+                >
+                  {missing.length > 0 ? "?" : formatMoney(Math.abs(result))}
+                </dd>
+              </div>
+            </dl>
+            <p className="mt-3 text-xs leading-5 text-[#5f6c63]">
+              {t("Sales include money customers still owe.")}
+              {profit.stock_paid > 0 &&
+                ` ${t("{amount} paid for sugar purchases is not taken off again; the buying price covers it.", { amount: formatMoney(profit.stock_paid) })}`}
+            </p>
+          </div>
+
+          {missing.length > 0 && (
+            <div className="space-y-3 rounded-[22px] border border-amber-200 bg-amber-50 p-4">
+              <p className="text-sm font-semibold text-amber-900">
+                {t("To see the profit, enter what you pay for the sugar.")}
+              </p>
+              {STOCK_UNIT_ORDER.filter((unit) => missing.includes(unit)).map((unit) => (
+                <BuyingPriceForm
+                  key={unit}
+                  unit={unit}
+                  onSaved={onPriceSaved}
+                  onAddStock={onAddStock}
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="overflow-hidden rounded-[22px] border border-[#e8ece5] bg-white shadow-[0_1px_2px_rgba(25,45,32,0.04)]">
+            <h3 className="border-b border-[#eef0eb] px-4 py-3.5 text-base font-semibold text-[#25372c]">
+              {t("Expenses")}
+            </h3>
+            {data.expenses.length === 0 ? (
+              <p className="px-5 py-10 text-center text-sm text-[#5f6c63]">
+                {t("No expenses this month")}
+              </p>
+            ) : (
+              <ul className="divide-y divide-[#eef0eb]">
+                {data.expenses.map((expense) => (
+                  <li key={expense.id} className="flex items-center gap-3 py-2.5 pl-4 pr-2">
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[15px] font-semibold text-[#25372c]">
+                        {expenseLabel(expense.category)}
+                      </span>
+                      <span className="block truncate text-xs text-[#5f6c63]">
+                        {formatShortDate(expense.spent_on)} ·{" "}
+                        {paymentMethodLabel(expense.payment_method)}
+                        {expense.note ? ` · ${expense.note}` : ""}
+                      </span>
+                    </span>
+                    <span className="text-[15px] font-bold tabular-nums text-[#25372c]">
+                      {formatMoney(Number(expense.amount))}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={t("Delete expense")}
+                      onClick={() => onDelete(expense)}
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#b25543] active:bg-[#fdeeea]"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function BuyingPriceForm({
+  unit,
+  onSaved,
+  onAddStock,
+}: {
+  unit: StockUnit;
+  onSaved: () => void;
+  onAddStock: () => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const cost = Number(new FormData(event.currentTarget).get("cost"));
+    setSaving(true);
+    setError("");
+    try {
+      await setBuyingPrice(unit, cost);
+      onSaved();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Unable to save the price.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={save}>
+      <label className="text-xs font-medium text-amber-900">
+        {unit === "bulk"
+          ? t("Buying price of 1 kg loose sugar (₹)")
+          : t("Buying price of one {size} packet (₹)", { size: unit })}
+        <span className="mt-1.5 flex gap-2">
+          <input
+            className={`${inputClass} !mt-0 min-w-0 flex-1`}
+            name="cost"
+            type="number"
+            inputMode="decimal"
+            min="0.01"
+            step="0.01"
+            required
+            placeholder="0"
+          />
+          <button type="submit" className={primaryButton} disabled={saving}>
+            {t("Save")}
+          </button>
+        </span>
+      </label>
+      {error && (
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <button type="button" className={secondaryButton} onClick={onAddStock}>
+            {t("Add Stock")}
+          </button>
+        </div>
+      )}
+    </form>
+  );
+}
+
 function DayClosingView({ initialDate }: { initialDate: string }) {
   const [date, setDate] = useState(initialDate);
   const [closing, setClosing] = useState<DayClosing | null>(null);
@@ -5983,10 +6658,11 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
     method,
     cameIn: closing?.methods[method]?.came_in ?? 0,
     wentOut: closing?.methods[method]?.went_out ?? 0,
+    spent: closing?.methods[method]?.spent ?? 0,
   }));
   const cash = rows[0];
   const expectedCash =
-    Math.round((Number(startCash || 0) + cash.cameIn - cash.wentOut) * 100) / 100;
+    Math.round((Number(startCash || 0) + cash.cameIn - cash.wentOut - cash.spent) * 100) / 100;
   const difference =
     Math.round((Number(countedCash || 0) - expectedCash) * 100) / 100;
 
@@ -6017,10 +6693,14 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
           <dl className="divide-y divide-[#eef0eb] rounded-2xl border border-[#e4e8e1] px-4">
             {rows
               .filter(
-                ({ method, cameIn, wentOut }) =>
-                  method === "cash" || method === "upi" || cameIn > 0 || wentOut > 0,
+                ({ method, cameIn, wentOut, spent }) =>
+                  method === "cash" ||
+                  method === "upi" ||
+                  cameIn > 0 ||
+                  wentOut > 0 ||
+                  spent > 0,
               )
-              .map(({ method, cameIn, wentOut }) => (
+              .map(({ method, cameIn, wentOut, spent }) => (
                 <div key={method} className="flex items-start justify-between gap-3 py-3">
                   <dt className="text-sm font-medium text-[#47574b]">
                     {paymentMethodLabel(method)}
@@ -6029,12 +6709,22 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
                         {t("Returned to customers")}
                       </span>
                     )}
+                    {spent > 0 && (
+                      <span className="mt-0.5 block text-xs font-normal text-[#b25543]">
+                        {t("Expenses")}
+                      </span>
+                    )}
                   </dt>
                   <dd className="text-right text-base font-bold text-[#285d42] tabular-nums">
                     {formatMoney(cameIn)}
                     {wentOut > 0 && (
                       <span className="mt-0.5 block text-xs font-semibold text-[#b25543]">
                         − {formatMoney(wentOut)}
+                      </span>
+                    )}
+                    {spent > 0 && (
+                      <span className="mt-0.5 block text-xs font-semibold text-[#b25543]">
+                        − {formatMoney(spent)}
                       </span>
                     )}
                   </dd>
@@ -6085,7 +6775,7 @@ function DayClosingView({ initialDate }: { initialDate: string }) {
             )}
           </div>
           <p className="text-xs leading-5 text-[#5f6c63]">
-            {t("Money you spent from the cash box is not counted here. These two amounts are not saved.")}
+            {t("Money spent is taken off only if you added it in Expenses. These two amounts are not saved.")}
           </p>
         </>
       )}

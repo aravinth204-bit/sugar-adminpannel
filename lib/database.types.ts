@@ -55,6 +55,8 @@ export type Database = {
           cancelled_at: string | null;
           cancel_reason: string | null;
           created_at: string;
+          bill_id: string | null;
+          bill_line: number;
         };
         Insert: {
           id?: string;
@@ -175,6 +177,7 @@ export type Database = {
           quantity: number;
           added_on: string;
           note: string | null;
+          cost_per_unit: number | null;
           created_at: string;
         };
         Insert: {
@@ -183,6 +186,7 @@ export type Database = {
           quantity: number;
           added_on?: string;
           note?: string | null;
+          cost_per_unit?: number | null;
           created_at?: string;
         };
         Update: {
@@ -191,8 +195,31 @@ export type Database = {
           quantity?: number;
           added_on?: string;
           note?: string | null;
+          cost_per_unit?: number | null;
           created_at?: string;
         };
+        Relationships: [];
+      };
+      expenses: {
+        Row: {
+          id: string;
+          spent_on: string;
+          category: string;
+          amount: number;
+          payment_method: "cash" | "upi" | "bank" | "other";
+          note: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          spent_on: string;
+          category: string;
+          amount: number;
+          payment_method: "cash" | "upi" | "bank" | "other";
+          note?: string | null;
+          created_at?: string;
+        };
+        Update: Record<string, never>;
         Relationships: [];
       };
       shop_settings: {
@@ -311,6 +338,41 @@ export type Database = {
           daily_totals: Record<string, { sales: number; collection: number }>;
         };
       };
+      add_bill_once: {
+        Args: {
+          p_id: string;
+          p_customer_id: string;
+          p_items: Json;
+          p_amount_paid?: number;
+          p_sale_date?: string;
+          p_notes?: string | null;
+          p_discount?: number;
+          p_payment_method?: "cash" | "upi";
+        };
+        Returns: string;
+      };
+      cancel_bill: {
+        Args: {
+          p_bill_id: string;
+          p_reason?: string | null;
+          p_cash_action?: "refunded" | "keep" | null;
+        };
+        Returns: undefined;
+      };
+      set_buying_price: {
+        Args: { p_stock_unit: "500g" | "1kg" | "bulk"; p_cost: number };
+        Returns: undefined;
+      };
+      fetch_profit: {
+        Args: { p_from: string; p_to: string };
+        Returns: {
+          sales: number;
+          goods_cost: number;
+          expenses: number;
+          stock_paid: number;
+          missing_price: ("500g" | "1kg" | "bulk")[];
+        };
+      };
       fetch_day_closing: {
         Args: { p_date: string; p_timezone?: string };
         Returns: {
@@ -319,7 +381,7 @@ export type Database = {
           methods: Partial<
             Record<
               "cash" | "upi" | "bank" | "other",
-              { came_in: number; went_out: number }
+              { came_in: number; went_out: number; spent: number }
             >
           >;
         };
